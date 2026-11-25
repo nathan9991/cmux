@@ -32,6 +32,23 @@ import Testing
         #expect(event.ledgerReason == "devTools Runtime.bindingCalled cmuxMedia")
     }
 
+    /// The same step: 0.38 DevTools results/s at idle are replies to calls the app sends itself. Bench builds record
+    /// each call at the send, by method, and a `Runtime.evaluate` by the name its expression starts with (a page push
+    /// is `__cmuxPageHostResolve(...)`, a script batch a function name).
+    @Test func aDevToolsCallIsNamedByItsMethod() {
+        #expect(CEFDevToolsLedger.reason(method: "Page.getFrameTree", encodedParams: "{}") == "devTools call Page.getFrameTree")
+    }
+
+    @Test func anEvaluateCallIsNamedByTheStartOfItsExpression() {
+        let params = #"{"expression":"__cmuxPageHostResolve(12, {\"ok\":true})","contextId":3,"silent":true}"#
+        #expect(CEFDevToolsLedger.reason(method: "Runtime.evaluate", encodedParams: params)
+            == "devTools call Runtime.evaluate __cmuxPageHostResolve")
+        let long = #"{"expression":"globalThis.__cmuxInputReadyResend?.();"}"#
+        #expect(CEFDevToolsLedger.reason(method: "Runtime.evaluate", encodedParams: long)
+            == "devTools call Runtime.evaluate globalThis.__cmuxInputReadyResend")
+        #expect(CEFDevToolsLedger.reason(method: "Runtime.evaluate", encodedParams: "{}") == "devTools call Runtime.evaluate")
+    }
+
     @Test func otherEventsAreNamedByTheirCase() {
         let event = CEFShimEvent(kind: 52, browser: 3, request: 9, a: 1, b: 0, s1: "example.com", s2: "r")
         #expect(event.ledgerReason == "authPrompt")
