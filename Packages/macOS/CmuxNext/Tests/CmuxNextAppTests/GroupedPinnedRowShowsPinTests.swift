@@ -122,12 +122,15 @@ import Testing
         return row
     }
 
-    @Test(arguments: DensityPreset.allCases, [Metrics.sidebarMinWidth, 260])
-    func aPinnedGroupMemberDrawsItsPinBesideItsIconAndStatus(_ preset: DensityPreset, width: CGFloat) throws {
+    /// `nil` width: the sidebar's narrowest (`Metrics.sidebarMinWidth`, main-actor state, so read in the test under the
+    /// preset's scale, not in the arguments, which are evaluated off the actor).
+    @Test(arguments: DensityPreset.allCases, [nil, 260] as [CGFloat?])
+    func aPinnedGroupMemberDrawsItsPinBesideItsIconAndStatus(_ preset: DensityPreset, width given: CGFloat?) throws {
         try autoreleasepool {
             Motion.reduceMotionOverride = true
             defer { Motion.reduceMotionOverride = nil }
             try DensityTokens.$scoped.withValue(preset.tokens) {
+                let width = given ?? Metrics.sidebarMinWidth
                 let (sidebar, window) = Self.sidebar(width: width)
                 defer { window.close() }
                 let what = "\(preset.rawValue)/\(Int(width))pt"
