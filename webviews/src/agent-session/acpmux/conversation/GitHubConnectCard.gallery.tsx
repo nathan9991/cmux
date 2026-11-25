@@ -295,6 +295,10 @@ export default componentEntry<Props>({
       note: "The connection leaves the repository out: Connect opens GitHub's page to add it.",
       props: { need: need("not-covered") },
     },
+    "permissions-pending": {
+      note: "The installation has not accepted the App's updated permissions yet.",
+      props: { need: need("permissions-pending") },
+    },
     waiting: {
       note: "After the tap: finish on GitHub; the chat goes on when the person is back. Continue does it by hand.",
       props: {

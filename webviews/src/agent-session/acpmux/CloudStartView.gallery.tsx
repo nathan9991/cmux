@@ -349,6 +349,35 @@ export default componentEntry<ComponentProps<typeof CloudStartView>>({
         githubStore: galleryGitHub,
       },
     },
+    "proof-needs-github-no-login": {
+      note: "PR 57143 proof: no gh login carried.",
+      props: {
+        start: {
+          ...begun,
+          state: "failed",
+          code: "seed.needs_github",
+          retryable: true,
+          message: "Sign in with GitHub so Cloud can clone manaflow-ai/cmux.",
+        },
+        onRetry: () => undefined,
+        githubStore: galleryGitHub,
+      },
+    },
+    "proof-needs-github-carried": {
+      note: "PR 57143 proof: carried login can't reach the repo.",
+      props: {
+        start: {
+          ...begun,
+          state: "failed",
+          code: "seed.needs_github",
+          retryable: true,
+          message:
+            "Your GitHub login octocat can't reach manaflow-ai/cmux. Sign in with GitHub to give Cloud access to it.",
+        },
+        onRetry: () => undefined,
+        githubStore: galleryGitHub,
+      },
+    },
     "chat-starting-here": {
       note: "A chat is already starting in this tab (unavailable_now): Open a new Cloud chat carries the same prompt and folder there.",
       props: {

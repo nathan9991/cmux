@@ -1,0 +1,9 @@
+{
+  "envs": [["dark", "none"], ["light", "none"]],
+  "shots": [
+    { "name": "chat-card-sign-in", "entry": "agent-pane.github-connect-card", "variant": "not-connected", "width": 620, "height": 240, "deviceScaleFactor": 2, "arms": { "now": "" } },
+    { "name": "chat-card-permissions-pending", "entry": "agent-pane.github-connect-card", "variant": "permissions-pending", "width": 620, "height": 240, "deviceScaleFactor": 2, "arms": { "now": "" } },
+    { "name": "start-card-no-login", "entry": "agent-pane.cloud-start", "variant": "proof-needs-github-no-login", "width": 620, "height": 380, "deviceScaleFactor": 2, "arms": { "now": "" } },
+    { "name": "start-card-carried-login", "entry": "agent-pane.cloud-start", "variant": "proof-needs-github-carried", "width": 620, "height": 380, "deviceScaleFactor": 2, "arms": { "now": "" } }
+  ]
+}
