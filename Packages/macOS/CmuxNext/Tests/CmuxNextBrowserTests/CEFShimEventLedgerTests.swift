@@ -17,6 +17,21 @@ import Testing
         #expect(event.ledgerReason == "devTools reply")
     }
 
+    /// cmux20-bench, 2026-11-25 (step bf7a2a1f): 0.24 binding calls/s and 0.38 DevTools results/s at idle, with no
+    /// page timer of its own in sight. A page host call names its op (pageClient.ts's `{t: "call", op}`, JSON in the
+    /// binding's string payload), so the ledger says which page op it was.
+    @Test func aPageHostBindingCallIsNamedByItsOp() {
+        let json = #"{"method":"Runtime.bindingCalled","params":{"name":"__cmuxPageHost","payload":"{\"name\":\"cmuxPage\",\"body\":{\"t\":\"call\",\"id\":7,\"op\":\"cmux.page.heartbeat\",\"params\":{\"handled\":0}}}","executionContextId":3}}"#
+        let event = CEFShimEvent(kind: 32, browser: 3, request: 0, a: 0, b: 0, s1: json, s2: "")
+        #expect(event.ledgerReason == "devTools Runtime.bindingCalled __cmuxPageHost cmux.page.heartbeat")
+    }
+
+    @Test func aBindingCallWithNoOpIsNamedByItsBinding() {
+        let json = #"{"method":"Runtime.bindingCalled","params":{"name":"cmuxMedia","payload":"{}","executionContextId":3}}"#
+        let event = CEFShimEvent(kind: 32, browser: 3, request: 0, a: 0, b: 0, s1: json, s2: "")
+        #expect(event.ledgerReason == "devTools Runtime.bindingCalled cmuxMedia")
+    }
+
     @Test func otherEventsAreNamedByTheirCase() {
         let event = CEFShimEvent(kind: 52, browser: 3, request: 9, a: 1, b: 0, s1: "example.com", s2: "r")
         #expect(event.ledgerReason == "authPrompt")
