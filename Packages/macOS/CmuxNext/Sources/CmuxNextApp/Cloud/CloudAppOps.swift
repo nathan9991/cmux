@@ -48,7 +48,7 @@ extension AppServices {
             connection: { [weak self] in self?.machines.local.connection },
             credential: { [weak self] in
                 guard let cloud = self?.cloud else { throw CancellationError() }
-                let team = (try? await cloud.installIdentity.installToken()).flatMap(MacInstallIdentity.team(ofToken:))
+                let team = cloud.auth.teamID // the access token's team: the platform refuses another (403)
                 return .init(api: cloud.auth.configuration.workspaceAPIBaseURL().absoluteString, accessToken: try await cloud.auth.tokens().access, team: team)
             })
     }
@@ -72,7 +72,7 @@ func cloudTryAnotherApproach(chat key: String, session expected: String, through
         forkMachine: { plan in
             let owner = CloudOwnerAPIClient(
                 baseURL: services.cloud.auth.configuration.workspaceAPIBaseURL(), accessToken: { try await services.cloud.auth.tokens().access },
-                teamID: { [identity = services.cloud.installIdentity] in (try? await identity.installToken()).flatMap(MacInstallIdentity.team(ofToken:)) }, buildSpace: services.cloud.configuration.buildSpace)
+                teamID: { [auth = services.cloud.auth] in await auth.teamID }, buildSpace: services.cloud.configuration.buildSpace)
             let children = try await owner.forkRun(workspace: plan.workspace, clientKey: plan.clientKey,
                                                    sourceMachine: plan.sourceMachine, session: plan.session,
                                                    harnesses: [plan.harness])
