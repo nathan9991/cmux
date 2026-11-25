@@ -71,6 +71,8 @@ SETTINGS_EXPORTS = _settings_exports()
 SDK_INPUTS = r"cmux-tui/spec/|cmux-tui/bindings/codegen/|cmux-tui/bindings/rust/scripts/sync-resource-api\.py"
 CAPABILITY_INPUTS = (
     r"Packages/macOS/CmuxNext/Sources/CmuxNextDaemon/Connection/DaemonEndpoint\.swift$"
+    r"|cmux-tui/spec/gui-capabilities\.json$"
+    r"|scripts/cmux-next/gen-daemon-capabilities\.py$"
     r"|Packages/macOS/CmuxNext/Tests/CmuxNextDaemonTests/DaemonCapabilityExportTests\.swift$"
     r"|scripts/cmux-next/check-daemon-capabilities-fresh\.py$"
     r"|scripts/cmux-next/tests/daemon-capabilities-fresh\.test\.sh$"

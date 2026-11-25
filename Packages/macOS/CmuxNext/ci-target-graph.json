@@ -1221,6 +1221,7 @@
       ],
       "packages": [],
       "reads": [
+        "cmux-tui/spec/gui-capabilities.json",
         "plans/cmux-next/daemon-capabilities.json",
         "scripts/cmux-next/pin-cmux-tui.sh"
       ]
@@ -2649,6 +2650,12 @@
       ],
       "packages": [],
       "reads": []
+    },
+    "DaemonCapabilitiesPlugin": {
+      "kind": "plugin",
+      "path": "Packages/macOS/CmuxNext/Sources/DaemonCapabilitiesPlugin",
+      "targets": [],
+      "packages": []
     },
     "SettingsSchemaPlugin": {
       "kind": "plugin",
