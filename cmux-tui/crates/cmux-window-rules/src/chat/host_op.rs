@@ -13,6 +13,8 @@
 use serde::Serialize;
 use serde_json::{Map, Value};
 
+#[path = "host_op_chats.rs"]
+pub mod chats;
 #[path = "host_op_host.rs"]
 pub mod host;
 #[path = "host_op_pane.rs"]
@@ -60,6 +62,7 @@ pub fn methods() -> Vec<&'static str> {
         .chain(GITHUB_METHODS.iter())
         .chain(pane::PANE_METHODS.iter())
         .chain(host::HOST_METHODS.iter())
+        .chain(chats::CHAT_METHODS.iter())
         .copied()
         .collect();
     all.sort_unstable();
@@ -122,6 +125,8 @@ pub enum HostOp {
     Pane { pane: pane::PaneOp },
     /// One of the host's own small asks ([`host::HostCall`]).
     Host { host: host::HostCall },
+    /// A chat list or agent ask ([`chats::ChatCall`]).
+    Chat { chat: chats::ChatCall },
 }
 
 /// Decodes one page message (`WKScriptMessage.body` as JSON): an object with
@@ -151,6 +156,8 @@ pub fn decode_method(method: &str, params: Option<&Map<String, Value>>) -> HostO
         pane::decode(method, params).map(|pane| HostOp::Pane { pane })
     } else if host::HOST_METHODS.contains(&method) {
         host::decode(method, params).map(|host| HostOp::Host { host })
+    } else if chats::CHAT_METHODS.contains(&method) {
+        chats::decode(method, params).map(|chat| HostOp::Chat { chat })
     } else {
         return HostOp::Swift;
     };
