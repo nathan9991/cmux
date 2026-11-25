@@ -69,15 +69,9 @@ func cloudTryAnotherApproach(chat key: String, session expected: String, through
                          parentLabel: "Try another approach · \(place.workspaceName)")
         },
         forkMachine: { plan in
-            let owner = CloudOwnerAPIClient(
-                baseURL: services.cloud.auth.configuration.workspaceAPIBaseURL(),
-                accessToken: { guard let token = await services.cloud.auth.machineRoutesToken(identity: services.cloud.installIdentity) else { throw CloudAPIError.notSignedIn }; return token },
-                teamID: { [identity = services.cloud.installIdentity] in await identity.installTeam() }, buildSpace: services.cloud.configuration.buildSpace, machineIO: services.cloud.auth.machineIO)
-            let children = try await owner.forkRun(workspace: plan.workspace, clientKey: plan.clientKey,
-                                                   sourceMachine: plan.sourceMachine, session: plan.session,
-                                                   harnesses: [plan.harness])
-            guard let child = children.first else { throw cloudTryAnotherApproachFailure("Cloud did not return a child") }
-            return child
+            try await CloudTryAnotherApproach.copyMachine(plan) { op, arg, value, answers in
+                try await services.cloud.machineChange(op, [arg: .string(value)], answers: answers, allow: { true })
+            }
         },
         forkTranscript: { plan, childMachine in
             let ready = await CloudWait.holds(tries: 60, each: .seconds(3),
