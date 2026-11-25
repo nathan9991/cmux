@@ -325,7 +325,7 @@ fn fullscreen_box(chrome: &Chrome, running: bool, fresh: bool, width: usize) -> 
         if let Some(text) = chrome.placeholder.as_deref() {
             let room = width.saturating_sub(4);
             let text: String = text.chars().take(room).collect();
-            d.push(&text, Style::PLAIN.with(crate::FAINT));
+            d.push(&text, Style::PLAIN.with(FAINT));
         }
         out.push(d);
     }
