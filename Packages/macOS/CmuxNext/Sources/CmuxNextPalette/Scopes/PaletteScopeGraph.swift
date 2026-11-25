@@ -1,8 +1,10 @@
 public import Foundation
 
 /// Every palette scope and how scopes enter each other: which prefix or
-/// keyword enters which child from a given parent. Pure and immutable; the
-/// reducer reads it as its environment.
+/// keyword enters which child from a given parent. Immutable; the reducer
+/// reads it as its environment. Registration (collisions, invalid prefixes,
+/// the user's prefix assignments) runs in Rust (cmux-palette-ranker
+/// src/nav/graph.rs, `PaletteNavCore.registerGraph`); this is its answer.
 nonisolated public struct PaletteScopeGraph: Sendable {
     /// Why a descriptor was left out of the graph.
     public enum Problem: Hashable, Sendable {
@@ -28,67 +30,17 @@ nonisolated public struct PaletteScopeGraph: Sendable {
     /// Registers `descriptors` in order. A later descriptor that collides
     /// with an earlier one keeps its id but loses the colliding prefix or
     /// keyword (user assignments are registered first, so they win).
-    public init(root: PaletteScopeDescriptor, scopes descriptors: [PaletteScopeDescriptor]) {
-        // The root has no prefix, keyword or parent: it is only ever level 0.
-        self.root = PaletteScopeDescriptor(
-            id: .root, title: root.title, symbol: root.symbol, placeholder: root.placeholder,
-            parents: .only([]), emptyQuerySelection: root.emptyQuerySelection, openAction: root.openAction, owner: root.owner
-        )
-        for descriptor in descriptors { register(descriptor) }
-    }
-
-    private mutating func register(_ input: PaletteScopeDescriptor) {
-        var descriptor = input
-        if descriptor.id == .root {
-            problems.append(.reservedID(descriptor.id))
-            return
+    /// `assigned` holds the user's prefix choices (`palette.scopes."<id>".prefix`,
+    /// nil removes one), applied first: the user's choice wins (decision D-PS4).
+    public init(root: PaletteScopeDescriptor, scopes descriptors: [PaletteScopeDescriptor],
+                assigned: [PaletteScopeID: String?] = [:]) {
+        let registered = PaletteNavCore.registerGraph(root: root, scopes: descriptors, assigned: assigned)
+        self.root = registered.root
+        for descriptor in registered.scopes {
+            scopes[descriptor.id] = descriptor
+            order.append(descriptor.id)
         }
-        if scopes[descriptor.id] != nil {
-            problems.append(.duplicateID(descriptor.id))
-            return
-        }
-        let registered = order.compactMap { scopes[$0] }
-        if let prefix = descriptor.prefix {
-            if !Self.isValidPrefix(prefix) {
-                problems.append(.invalidPrefix(descriptor.id, prefix))
-                descriptor.prefix = nil
-            } else if let other = registered.first(where: {
-                $0.prefix == prefix && Self.parentsOverlap($0.parents, descriptor.parents)
-            }) {
-                problems.append(.prefixCollision(descriptor.id, with: other.id, prefix: prefix))
-                descriptor.prefix = nil
-            }
-        }
-        var keywords: [String] = []
-        for keyword in descriptor.keywords where !keyword.isEmpty && !keywords.contains(keyword) {
-            if let other = registered.first(where: {
-                $0.keywords.contains(keyword) && Self.parentsOverlap($0.parents, descriptor.parents)
-            }) {
-                problems.append(.keywordCollision(descriptor.id, with: other.id, keyword: keyword))
-            } else {
-                keywords.append(keyword)
-            }
-        }
-        descriptor.keywords = keywords
-        scopes[descriptor.id] = descriptor
-        order.append(descriptor.id)
-    }
-
-    /// One grapheme that is punctuation or a symbol.
-    public static func isValidPrefix(_ prefix: String) -> Bool {
-        guard prefix.count == 1, let scalar = prefix.unicodeScalars.first, prefix.unicodeScalars.count == 1 else { return false }
-        return CharacterSet.punctuationCharacters.contains(scalar) || CharacterSet.symbols.contains(scalar)
-    }
-
-    /// Whether some parent allows both rule sets (conservative for
-    /// `anywhere`).
-    static func parentsOverlap(_ a: PaletteScopeDescriptor.Parents, _ b: PaletteScopeDescriptor.Parents) -> Bool {
-        switch (a, b) {
-        case (.anywhere, _), (_, .anywhere): true
-        case (.root, .root): true
-        case (.root, .only(let set)), (.only(let set), .root): set.contains(.root)
-        case (.only(let x), .only(let y)): !x.isDisjoint(with: y)
-        }
+        problems = registered.problems
     }
 
     public func descriptor(_ id: PaletteScopeID) -> PaletteScopeDescriptor? {
@@ -97,24 +49,12 @@ nonisolated public struct PaletteScopeGraph: Sendable {
 
     public func contains(_ id: PaletteScopeID) -> Bool { id == .root || scopes[id] != nil }
 
-    /// The scope that `prefix` enters from `parent`.
-    public func child(of parent: PaletteScopeID, prefix: Character) -> PaletteScopeDescriptor? {
-        let text = String(prefix)
-        return order.lazy.compactMap { self.scopes[$0] }.first { $0.prefix == text && $0.parents.allows(parent) }
-    }
-
     /// The scope whose keyword equals `text` (trimmed, case-insensitive)
     /// from `parent`.
     public func child(of parent: PaletteScopeID, keyword text: String) -> PaletteScopeDescriptor? {
         let keyword = text.trimmingCharacters(in: .whitespaces).lowercased()
         guard !keyword.isEmpty else { return nil }
         return order.lazy.compactMap { self.scopes[$0] }.first { $0.keywords.contains(keyword) && $0.parents.allows(parent) }
-    }
-
-    /// Whether `child` may be entered from `parent` by prefix, keyword or
-    /// scope row.
-    public func canEnter(_ child: PaletteScopeID, from parent: PaletteScopeID) -> Bool {
-        scopes[child]?.parents.allows(parent) ?? false
     }
 
     /// Scopes enterable from `parent`, in registration order.

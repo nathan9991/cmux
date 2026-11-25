@@ -8949,6 +8949,7 @@ CmuxNextPalette	struct	PaletteRankedRow	0	PLATFORM	0	0	Packages/macOS/CmuxNext/S
 CmuxNextPalette	struct	PaletteRankedSection	0	PLATFORM	0	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/PaletteRanker.swift	from struct PaletteRankedRow:5: Swift wrapper over the Rust ranker handle
 CmuxNextPalette	class	PaletteRankerBridge	0	PLATFORM	0	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/PaletteRankerBridge.swift	from enum PaletteRankerBridgeError:5: FFI bridge to the Rust ranker C ABI
 CmuxNextPalette	enum	PaletteRankerBridgeError	0	PLATFORM	0	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/PaletteRankerBridge.swift	FFI bridge to the Rust ranker C ABI
+CmuxNextPalette	class	PaletteNavCore	0	PLATFORM	0	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteNavCore.swift	FFI bridge to the Rust palette nav core C ABI
 CmuxNextPalette	struct	PaletteRankerBridgeEntry	0	MIRROR	0	100	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/PaletteRankerBridgePayload.swift	hand-written ranker request entry JSON types
 CmuxNextPalette	struct	PaletteRankerBridgeFrecency	0	MIRROR	0	100	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/PaletteRankerBridgePayload.swift	from struct PaletteRankerBridgeEntry:3: hand-written ranker request entry JSON types
 CmuxNextPalette	struct	PaletteRankerBridgeFrecencyEntry	0	MIRROR	0	100	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/PaletteRankerBridgePayload.swift	from struct PaletteRankerBridgeEntry:3: hand-written ranker request entry JSON types
@@ -9016,14 +9017,14 @@ CmuxNextPalette	struct	PaletteRankFixtureEntry	0	PLATFORM	0	0	Packages/macOS/Cmu
 CmuxNextPalette	struct	PaletteRankFixtureSection	0	PLATFORM	0	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteController+RankFixture.swift	from struct PaletteRankFixtureEntry:4: rank fixture export for tests
 CmuxNextPalette	extension	PaletteController	0	LOGIC	100	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteController+Scopes.swift	scope graph build from tunables and sources
 CmuxNextPalette	enum	PaletteItemActionsStyle	0	PLATFORM	0	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteItemActionsStyle.swift	tunable choice for item actions style
-CmuxNextPalette	enum	PaletteNavEffect	0	LOGIC	100	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteNavEvent.swift	from enum PaletteNavEvent:2: palette nav reducer events
-CmuxNextPalette	enum	PaletteNavEvent	0	LOGIC	100	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteNavEvent.swift	palette nav reducer events
-CmuxNextPalette	enum	PaletteNavRefusal	0	LOGIC	100	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteNavEvent.swift	from enum PaletteNavEvent:2: palette nav reducer events
-CmuxNextPalette	struct	PaletteNavConfig	0	LOGIC	100	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteNavReducer.swift	palette nav reducer: open, push, pop, tab, activate, selection
-CmuxNextPalette	struct	PaletteNavReducer	0	LOGIC	100	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteNavReducer.swift	from struct PaletteNavConfig:3: palette nav reducer: open, push, pop, tab, activate, selection
-CmuxNextPalette	struct	PaletteNavLevel	0	LOGIC	100	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteNavState.swift	from struct PaletteNavState:5: palette nav state: levels, queries, selections
-CmuxNextPalette	struct	PaletteNavRow	0	LOGIC	100	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteNavState.swift	from struct PaletteNavState:5: palette nav state: levels, queries, selections
-CmuxNextPalette	struct	PaletteNavState	0	LOGIC	100	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteNavState.swift	palette nav state: levels, queries, selections
+CmuxNextPalette	enum	PaletteNavEffect	0	MIRROR	0	100	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteNavEvent.swift	from enum PaletteNavEvent:2: palette nav reducer events (mirror of cmux-palette-ranker src/nav)
+CmuxNextPalette	enum	PaletteNavEvent	0	MIRROR	0	100	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteNavEvent.swift	palette nav reducer events (mirror of cmux-palette-ranker src/nav)
+CmuxNextPalette	enum	PaletteNavRefusal	0	MIRROR	0	100	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteNavEvent.swift	from enum PaletteNavEvent:2: palette nav reducer events (mirror of cmux-palette-ranker src/nav)
+CmuxNextPalette	struct	PaletteNavConfig	0	MIRROR	0	100	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteNavReducer.swift	navigation rules value (graph, config) handed to the Rust nav core
+CmuxNextPalette	struct	PaletteNavReducer	0	MIRROR	0	100	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteNavReducer.swift	from struct PaletteNavConfig:3: navigation rules value (graph, config) handed to the Rust nav core
+CmuxNextPalette	struct	PaletteNavLevel	0	MIRROR	0	100	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteNavState.swift	from struct PaletteNavState:5: palette nav state: levels, queries, selections (mirror of cmux-palette-ranker src/nav)
+CmuxNextPalette	struct	PaletteNavRow	0	MIRROR	0	100	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteNavState.swift	from struct PaletteNavState:5: palette nav state: levels, queries, selections (mirror of cmux-palette-ranker src/nav)
+CmuxNextPalette	struct	PaletteNavState	0	MIRROR	0	100	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteNavState.swift	palette nav state: levels, queries, selections (mirror of cmux-palette-ranker src/nav)
 CmuxNextPalette	struct	PaletteRunSelection	0	LOGIC	100	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteRunSelection.swift	run selection refusal rules
 CmuxNextPalette	class	PaletteScopeListProvider	0	LOGIC	100	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteScopeCatalog.swift	from extension PaletteScopeID:5: built-in scope id catalog
 CmuxNextPalette	enum	PaletteItemActionsPage	0	LOGIC	100	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteScopeCatalog.swift	from extension PaletteScopeID:5: built-in scope id catalog
@@ -9035,7 +9036,7 @@ CmuxNextPalette	class	PaletteScopeChipView	0	PLATFORM	0	0	Packages/macOS/CmuxNex
 CmuxNextPalette	class	PaletteScopeChipsView	0	PLATFORM	0	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteScopeChipViews.swift	AppKit scope chip views
 CmuxNextPalette	struct	PaletteScopeDescriptor	0	LOGIC	100	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteScopeDescriptor.swift	from struct PaletteScopeID:5: scope id and descriptor model
 CmuxNextPalette	struct	PaletteScopeID	0	LOGIC	100	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteScopeDescriptor.swift	scope id and descriptor model
-CmuxNextPalette	struct	PaletteScopeGraph	0	LOGIC	100	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteScopeGraph.swift	scope graph validation and keyword entry
+CmuxNextPalette	struct	PaletteScopeGraph	0	MIRROR	0	100	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteScopeGraph.swift	scope graph registered in Rust (cmux-palette-ranker src/nav/graph.rs); lookups only
 CmuxNextPalette	enum	PaletteOpenRefusal	0	PLATFORM	0	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteScopeStrings.swift	from extension PaletteStrings:4: localized scope strings
 CmuxNextPalette	enum	PaletteRunRefusal	0	PLATFORM	0	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteScopeStrings.swift	from extension PaletteStrings:4: localized scope strings
 CmuxNextPalette	extension	PaletteStrings	0	PLATFORM	0	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/Scopes/PaletteScopeStrings.swift	localized scope strings

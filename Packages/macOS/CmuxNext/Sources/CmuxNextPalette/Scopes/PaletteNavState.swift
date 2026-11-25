@@ -1,7 +1,8 @@
 /// The palette's navigation state: a stack of scope levels, each with its
 /// own query, rows and selection. Client view state (OWNERSHIP-PRINCIPLES:
-/// the client owns the view); it never leaves the palette. Changed only by
-/// `PaletteNavReducer`. plans/cmux-next/palette-scopes.md section 4.
+/// the client owns the view); it never leaves the palette. A mirror of the
+/// state the Rust reducer holds (cmux-palette-ranker src/nav), copied after
+/// every step by `PaletteNavCore`. plans/cmux-next/palette-scopes.md section 4.
 nonisolated public struct PaletteNavState: Equatable, Sendable {
     public internal(set) var isOpen = false
     /// Level 0 is the root scope while open; empty while closed.
@@ -17,8 +18,6 @@ nonisolated public struct PaletteNavState: Equatable, Sendable {
 
     /// Chips, root first: the scope of every level.
     public var scopePath: [PaletteScopeID] { levels.map(\.scope) }
-
-    func index(ofLevel id: Int) -> Int? { levels.firstIndex { $0.id == id } }
 }
 
 /// One level of the palette stack.

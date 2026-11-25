@@ -119,7 +119,11 @@ public final class PaletteModel {
     /// caller opens and pushes: the first page opened is the root.
     @ObservationIgnored public var scopePage: (@MainActor (PaletteScopeID, PaletteItem?) -> PalettePageSpec?)?
     /// The navigation rules: the scope graph and the entry gestures.
-    @ObservationIgnored public var navigation = PaletteNavReducer(graph: .rootOnly)
+    @ObservationIgnored public var navigation = PaletteNavReducer(graph: .rootOnly) {
+        didSet { navCore.install(navigation) }
+    }
+    /// The Rust navigation core: it holds the state `nav` mirrors and runs every step.
+    @ObservationIgnored let navCore = PaletteNavCore()
     /// Tab on a row with commands drills into its Actions scope instead of
     /// opening the floating Actions menu (Debug Settings
     /// `palette.itemActions`).
