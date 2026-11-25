@@ -54,7 +54,9 @@ int32_t cmux_palette_ranker_rank(
  * {config} answers it normalized; "reduce" {events, full} applies the events and answers
  * {effects, state}, whose levels carry "rows" only when they changed since the last answer (all
  * of them when "full"); "state" {full} answers the state; "tabSearchRows" {entries, style,
- * strings} answers Search Tabs rows (src/tab_search.rs) and leaves the state alone. Return codes are the ranker's; the
+ * strings} answers Search Tabs rows (src/tab_search.rs); "transcriptLines" {harness, sessionID,
+ * cwd, home, codexHome, claudeConfigDir} answers {"lines"}, an agent session's transcript text
+ * (src/transcript.rs; it reads files). Those two leave the state alone. Return codes are the ranker's; the
  * response bytes stay valid until the next call on `nav`. A handle is not thread-safe. */
 typedef struct CmuxPaletteNav CmuxPaletteNav;
 
