@@ -50,6 +50,7 @@ mod schema;
 mod settings_tools;
 mod slides_tool;
 mod terminal_talk_tools;
+mod token_tools;
 #[cfg(test)]
 mod tests;
 mod tool_list;
@@ -1296,6 +1297,9 @@ impl<B: Backend> Server<B> {
             return Ok(result);
         }
         if let Some(result) = device_tools::call(name, &arguments) {
+            return Ok(result);
+        }
+        if let Some(result) = token_tools::call(name, &arguments) {
             return Ok(result);
         }
         if let Some(tool) = remote_tools::find(name) {
