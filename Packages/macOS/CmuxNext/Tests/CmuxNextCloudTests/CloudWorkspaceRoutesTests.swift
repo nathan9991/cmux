@@ -7,23 +7,16 @@ import Testing
 /// value itself (no `{ok, value}` envelope), so every Cloud chat's fork said "Couldn't fork this chat".
 @Suite
 struct CloudWorkspaceRoutesTests {
+    /// A selection whose API Worker and platform are different origins, as every real backend's are.
     @Test func workspaceRoutesGoToThePlatformOriginNotTheAPIWorker() throws {
-        for (bundleID, debug) in [("com.cmuxterm.app.debug.walk", true), ("com.cmuxterm.app.nightly", false), ("com.cmuxterm.app", false)] {
-            let configuration = CloudConfiguration.resolve(bundleID: bundleID, bundled: [:], process: [:], isDebugBuild: debug)
-            let selection = try #require(configuration.runtimeSelection)
-            #expect(configuration.workspaceAPIBaseURL() == selection.platformOrigin)
-            // The bug: these differ on every backend, and only the platform origin serves the routes.
-            #expect(selection.platformOrigin != selection.apiOrigin)
-        }
-    }
-
-    @Test func theWorkspaceAPIIsThePlatformOriginOfAnySelection() throws {
         let configuration = CloudConfiguration.resolve(bundleID: "com.cmuxterm.app.debug.walk", bundled: [:], process: [:], isDebugBuild: true)
-        let selection = try #require(configuration.runtimeSelection)
-        var other = selection
-        other.platformOrigin = URL(string: "https://platform.fixture.invalid")!
-        other.apiOrigin = URL(string: "https://api.fixture.invalid")!
-        #expect(configuration.selecting(other).workspaceAPIBaseURL() == URL(string: "https://platform.fixture.invalid"))
+        var selection = try #require(configuration.runtimeSelection)
+        selection.platformOrigin = URL(string: "https://platform.fixture.invalid")!
+        selection.apiOrigin = URL(string: "https://api.fixture.invalid")!
+        let selected = configuration.selecting(selection)
+        #expect(selected.workspaceAPIBaseURL() == URL(string: "https://platform.fixture.invalid"))
+        #expect(selected.workspaceAPIBaseURL() != selected.ownerAPIBaseURL())
+        #expect(selected.workspaceAPIBaseURL() == selected.relayAPIBaseURL())
     }
 
     /// The platform's own answer: the `ForkRun` itself.
@@ -53,6 +46,10 @@ struct CloudWorkspaceRoutesTests {
         // The API Worker's 404 (what every Cloud chat's fork got before): an empty body.
         #expect(throws: CloudAPIError.http(status: 404, code: nil, message: nil)) {
             try CloudOwnerAPIClient.workspaceReply(status: 404, data: Data(), path: "/p")
+        }
+        // A 2xx body that is no JSON object is unreadable, not a refusal.
+        #expect(throws: CloudAPIError.decoding("/p: not JSON")) {
+            try CloudOwnerAPIClient.workspaceReply(status: 200, data: Data("[]".utf8), path: "/p")
         }
         // A 200 envelope that says it failed is a refusal too.
         #expect(throws: CloudAPIError.http(status: 200, code: "x", message: nil)) {

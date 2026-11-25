@@ -252,6 +252,7 @@ public struct CloudOwnerAPIClient: Sendable {
     /// of `{error: {code, message}}` or of the platform's tagged error (`{_tag, code, message}`).
     static func workspaceReply(status: Int, data: Data, path: String) throws -> Data {
         let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        if (200..<300).contains(status), object == nil { throw CloudAPIError.decoding("\(path): not JSON") }
         guard (200..<300).contains(status), let object, object["ok"] as? Bool != false else {
             let error = (object?["error"] as? [String: Any]) ?? object
             throw CloudAPIError.http(status: status, code: error?["code"] as? String, message: error?["message"] as? String)
