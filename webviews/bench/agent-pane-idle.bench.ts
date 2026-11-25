@@ -34,6 +34,10 @@ const PHASE_MS = Number(process.argv[4] ?? 5000);
 const RATE = Number(process.argv[5] ?? 20);
 const RESTS = Number(process.env.RESTS ?? 1);
 const MEMORY = process.env.MEMORY === "1";
+// PROFILE=1 builds the pane unminified and prints each phase's heaviest functions by self time and by inclusive time
+// (CDP Profiler), so a phase's cost names its code. The sampler runs on the renderer thread: its ms/s are inflated
+// (rest 2.8 -> ~50 ms/s), so read a cut's before/after from a run without PROFILE.
+const PROFILE = process.env.PROFILE === "1";
 for (const value of [TURNS, OTHERS, PHASE_MS, RATE, RESTS])
   if (!Number.isInteger(value) || value < 0) {
     console.error("usage: bun bench/agent-pane-idle.bench.ts [turns=300] [others=200] [phaseMs=5000] [rate=20]");
@@ -54,7 +58,10 @@ const answer = (method: string, params: Record<string, unknown> = {}): unknown =
   const lastSeq = chat.events.at(-1)?.seq ?? 0;
   switch (method) {
     case "initialize":
-      return { protocolVersion: 1, _meta: { acpmux: { origin: "local", extensions: [], operations: [] } } };
+      return {
+        protocolVersion: 1,
+        _meta: { acpmux: { origin: "local", extensions: [], operations: [] } },
+      };
     case "_acpmux/watch":
       return { sessions };
     case "_acpmux/attach": {
@@ -100,9 +107,19 @@ try {
         sockets.delete(ws);
       },
       message(ws, raw) {
-        const message = JSON.parse(String(raw)) as { id?: number; method: string; params?: Record<string, unknown> };
+        const message = JSON.parse(String(raw)) as {
+          id?: number;
+          method: string;
+          params?: Record<string, unknown>;
+        };
         if (message.id === undefined) return;
-        ws.send(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: answer(message.method, message.params) }));
+        ws.send(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: message.id,
+            result: answer(message.method, message.params),
+          }),
+        );
       },
     },
   });
@@ -117,7 +134,11 @@ try {
   const { build } = await import("vite");
   await build({
     configFile: path.join(webviews, "vite.config.acpmux-pane.mjs"),
-    build: { outDir: out, emptyOutDir: true },
+    build: {
+      outDir: out,
+      emptyOutDir: true,
+      ...(PROFILE ? { minify: false } : {}),
+    },
     logLevel: "error",
   });
   const statics = Bun.serve({
@@ -135,7 +156,9 @@ try {
     headless: true,
   });
   releases.push(() => browser.close());
-  const context = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+  const context = await browser.newContext({
+    viewport: { width: 1200, height: 800 },
+  });
   await addStabilityProbe(context, { boxes: false });
   const page = await context.newPage();
   const cdp = await cpuSession(page, true);
@@ -157,11 +180,16 @@ try {
     return () => clearInterval(timer);
   };
   const phases: Phase[] = [
-    ...Array.from({ length: RESTS }, (_, index) => ({ name: index === 0 ? "rest" : `rest${index + 1}` })),
+    ...Array.from({ length: RESTS }, (_, index) => ({
+      name: index === 0 ? "rest" : `rest${index + 1}`,
+    })),
     {
       name: "echo",
       start: repeat((tick) =>
-        notify("_acpmux/session_changed", { kind: "updated", session: others[tick % Math.max(1, OTHERS)] }),
+        notify("_acpmux/session_changed", {
+          kind: "updated",
+          session: others[tick % Math.max(1, OTHERS)],
+        }),
       ),
     },
     {
@@ -174,7 +202,10 @@ try {
         const session = others[tick % Math.max(1, OTHERS)];
         notify("_acpmux/session_changed", {
           kind: "updated",
-          session: { ...session, updatedAt: (Number(session?.updatedAt) || 0) + 1000 * (tick + 1) },
+          session: {
+            ...session,
+            updatedAt: (Number(session?.updatedAt) || 0) + 1000 * (tick + 1),
+          },
         });
       }),
     },
@@ -185,9 +216,15 @@ try {
   console.log("phase | renderer ms/s | wakeups/s | sources");
   for (const phase of phases) {
     if (phase.start && OTHERS === 0 && phase.name !== "presence") continue;
+    if (PROFILE && cdp) {
+      await cdp.send("Profiler.enable");
+      await cdp.send("Profiler.setSamplingInterval", { interval: 200 });
+      await cdp.send("Profiler.start");
+    }
     const stop = phase.start?.();
     const [quiet] = await measureIdle([{ page, cdp }], PHASE_MS);
     stop?.();
+    if (PROFILE && cdp) printProfile(phase.name, (await cdp.send("Profiler.stop")).profile);
     const seconds = PHASE_MS / 1000;
     const msPerSecond = (quiet!.cpuMs ?? 0) / seconds;
     console.log(
@@ -210,28 +247,90 @@ try {
   await release();
 }
 
+/// A phase's heaviest functions by self time, and the share of its samples each holds.
+type CpuProfile = {
+  nodes: {
+    id: number;
+    children?: number[];
+    callFrame: { functionName: string; url: string; lineNumber: number };
+  }[];
+  samples?: number[];
+};
+function printProfile(name: string, profile: CpuProfile) {
+  const counts = new Map<number, number>();
+  for (const id of profile.samples ?? []) counts.set(id, (counts.get(id) ?? 0) + 1);
+  const total = profile.samples?.length ?? 0;
+  const self = new Map<string, number>();
+  for (const node of profile.nodes) {
+    const frame = node.callFrame;
+    if (frame.functionName === "(idle)" || frame.functionName === "(program)") continue;
+    const file = frame.url.split("/").pop() ?? "";
+    const key = `${frame.functionName || "(anonymous)"} ${file}:${frame.lineNumber + 1}`;
+    self.set(key, (self.get(key) ?? 0) + (counts.get(node.id) ?? 0));
+  }
+  const busy = [...self.values()].reduce((sum, value) => sum + value, 0);
+  console.log(`  profile ${name}: ${busy} of ${total} samples busy`);
+  for (const [key, value] of [...self].sort((a, b) => b[1] - a[1]).slice(0, 15)) {
+    if (value > 0) console.log(`    ${((100 * value) / Math.max(1, busy)).toFixed(1)}% ${key}`);
+  }
+  // Inclusive: each node's samples and its subtree's, counted once per function on a stack (recursion).
+  const byId = new Map(profile.nodes.map((node) => [node.id, node]));
+  const keyOf = (node: CpuProfile["nodes"][number]) =>
+    `${node.callFrame.functionName || "(anonymous)"} ${node.callFrame.url.split("/").pop() ?? ""}:${node.callFrame.lineNumber + 1}`;
+  const inclusive = new Map<string, number>();
+  const walk = (id: number, onStack: Set<string>) => {
+    const node = byId.get(id)!;
+    const key = keyOf(node);
+    const fresh = !onStack.has(key) && node.callFrame.functionName !== "(root)";
+    if (fresh) onStack.add(key);
+    const own = counts.get(id) ?? 0;
+    const idle = node.callFrame.functionName === "(idle)" || node.callFrame.functionName === "(program)";
+    if (own && !idle) for (const held of onStack) inclusive.set(held, (inclusive.get(held) ?? 0) + own);
+    for (const child of node.children ?? []) walk(child, onStack);
+    if (fresh) onStack.delete(key);
+  };
+  walk(profile.nodes[0]!.id, new Set());
+  console.log(`  inclusive ${name}:`);
+  for (const [key, value] of [...inclusive].sort((a, b) => b[1] - a[1]).slice(0, 30))
+    if (key.includes(".js:")) console.log(`    ${((100 * value) / Math.max(1, busy)).toFixed(1)}% ${key}`);
+}
+
 /// The settled page's JS heap after a collection, and a heap snapshot's self size summed by node kind and by
 /// the largest object constructors and code names.
 async function printMemory(cdp: CDPSession) {
   await cdp.send("HeapProfiler.enable");
   await cdp.send("HeapProfiler.collectGarbage");
-  const { usedSize, totalSize } = (await cdp.send("Runtime.getHeapUsage")) as { usedSize: number; totalSize: number };
+  const { usedSize, totalSize } = (await cdp.send("Runtime.getHeapUsage")) as {
+    usedSize: number;
+    totalSize: number;
+  };
   const mb = (bytes: number) => (bytes / 1048576).toFixed(1);
   console.log(`agent-pane-idle memory: js heap used ${mb(usedSize)} MB of ${mb(totalSize)} MB`);
-  perfRow({ name: "agent_pane_idle.js_heap_mb", p50: usedSize / 1048576, p95: usedSize / 1048576, unit: "MB" });
+  perfRow({
+    name: "agent_pane_idle.js_heap_mb",
+    p50: usedSize / 1048576,
+    p95: usedSize / 1048576,
+    unit: "MB",
+  });
   const chunks: string[] = [];
   const onChunk = ({ chunk }: { chunk: string }) => void chunks.push(chunk);
   cdp.on("HeapProfiler.addHeapSnapshotChunk", onChunk);
   await cdp.send("HeapProfiler.takeHeapSnapshot", { reportProgress: false });
   cdp.off("HeapProfiler.addHeapSnapshotChunk", onChunk);
   const snapshot = JSON.parse(chunks.join("")) as {
-    snapshot: { meta: { node_fields: string[]; node_types: [string[], ...unknown[]] } };
+    snapshot: {
+      meta: { node_fields: string[]; node_types: [string[], ...unknown[]] };
+    };
     nodes: number[];
     strings: string[];
   };
   const fields = snapshot.snapshot.meta.node_fields;
   const width = fields.length;
-  const at = { type: fields.indexOf("type"), name: fields.indexOf("name"), size: fields.indexOf("self_size") };
+  const at = {
+    type: fields.indexOf("type"),
+    name: fields.indexOf("name"),
+    size: fields.indexOf("self_size"),
+  };
   const types = snapshot.snapshot.meta.node_types[0];
   const byType = new Map<string, number>();
   const byName = new Map<string, number>();
