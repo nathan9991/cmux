@@ -72,7 +72,7 @@ func cloudTryAnotherApproach(chat key: String, session expected: String, through
         forkMachine: { plan in
             let owner = CloudOwnerAPIClient(
                 baseURL: services.cloud.auth.configuration.workspaceAPIBaseURL(), accessToken: { try await services.cloud.auth.tokens().access },
-                teamID: { [auth = services.cloud.auth] in await auth.teamID }, buildSpace: services.cloud.configuration.buildSpace)
+                teamID: { [auth = services.cloud.auth] in await auth.teamID }, buildSpace: services.cloud.configuration.buildSpace, machineIO: services.cloud.auth.machineIO)
             let children = try await owner.forkRun(workspace: plan.workspace, clientKey: plan.clientKey,
                                                    sourceMachine: plan.sourceMachine, session: plan.session,
                                                    harnesses: [plan.harness])
