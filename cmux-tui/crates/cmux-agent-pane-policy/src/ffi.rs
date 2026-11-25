@@ -183,6 +183,14 @@ impl Pane {
 ///   turn's label ([`own_prompt_id`]).
 /// - `canonical_digest` `{value}`: `{"digest": hex|null}`, the sha256 of the
 ///   value's canonical JSON ([`canonical_digest`]); null when it has none.
+/// - `prompt_*`: a permission prompt as the app shows and answers it
+///   ([`crate::prompt`]): `prompt_scrub {text, prefix?}`, `prompt_visible
+///   {text}` and `prompt_cut {text, limit}` -> `{"text"}`;
+///   `prompt_shown_command {value?}` -> `{"command": text|null}`;
+///   `prompt_input_summary {input}` -> `{"summary": {"fields", "truncated"}|null}`;
+///   `prompt_option`, `prompt_once_option {allow, offered}` and
+///   `prompt_always_option {offered}` -> `{"option": id|null}`; `prompt_read
+///   {request}` -> `{"is_question", "is_tool_permission", "question", "summary"}`.
 /// - `canonical_json` `{value}`: `{"json": text|null}`, the value's canonical
 ///   JSON text ([`canonical_json`]), the bytes `canonical_digest` hashes; null
 ///   when it has none.
@@ -225,6 +233,7 @@ pub fn call(op: &str, request: &Value) -> Result<Value, i32> {
             let value = request.get("value").ok_or(ERR_INVALID)?;
             Ok(json!({"json": canonical_json(value)}))
         }
+        op if op.starts_with("prompt_") => prompt_call(op, request),
         "service_wait" => crate::service_wait::call(request).ok_or(ERR_INVALID),
         // A pane's own op without a pane.
         op if PANE_OPS.contains(&op) => Err(ERR_NULL),
@@ -269,6 +278,50 @@ pub fn filter_reply(method: &str, reply: &str, page_id: &str) -> Option<String> 
     let shape = policy().reply_shapes.get(method)?;
     let Ok(Value::Object(object)) = serde_json::from_str::<Value>(reply) else { return None };
     Some(filtered_reply(&object, shape, page_id))
+}
+
+/// The `prompt_*` ops: a permission prompt as the app shows and answers it ([`crate::prompt`]).
+fn prompt_call(op: &str, request: &Value) -> Result<Value, i32> {
+    use crate::prompt;
+    let text = |key: &str| request.get(key).and_then(Value::as_str).ok_or(ERR_INVALID);
+    let object = |key: &str| request.get(key).and_then(Value::as_object).ok_or(ERR_INVALID);
+    let offered =
+        || request.get("offered").and_then(Value::as_array).map(Vec::as_slice).ok_or(ERR_INVALID);
+    let allow = || request.get("allow").and_then(Value::as_bool).ok_or(ERR_INVALID);
+    match op {
+        "prompt_scrub" => {
+            let whole = request.get("prefix").and_then(Value::as_bool) != Some(true);
+            let text = text("text")?;
+            Ok(
+                json!({"text": if whole { prompt::scrub(text) } else { prompt::scrub_prefix(text) }}),
+            )
+        }
+        "prompt_visible" => Ok(json!({"text": prompt::visible(text("text")?)})),
+        "prompt_cut" => {
+            let limit = request.get("limit").and_then(Value::as_u64).ok_or(ERR_INVALID)?;
+            Ok(
+                json!({"text": prompt::cut(text("text")?, usize::try_from(limit).map_err(|_| ERR_INVALID)?)}),
+            )
+        }
+        "prompt_shown_command" => {
+            Ok(json!({"command": prompt::shown_command(request.get("value"))}))
+        }
+        "prompt_input_summary" => Ok(json!({"summary": prompt::input_summary(object("input")?)
+            .map(|(fields, truncated)| json!({"fields": fields, "truncated": truncated}))})),
+        "prompt_option" => Ok(json!({"option": prompt::option(allow()?, offered()?)})),
+        "prompt_once_option" => Ok(json!({"option": prompt::once_option(allow()?, offered()?)})),
+        "prompt_always_option" => Ok(json!({"option": prompt::always_option(offered()?)})),
+        "prompt_read" => {
+            let request = object("request")?;
+            Ok(json!({
+                "is_question": prompt::is_question(request),
+                "is_tool_permission": prompt::is_tool_permission(request),
+                "question": prompt::question(request),
+                "summary": prompt::summary(request),
+            }))
+        }
+        _ => Err(ERR_UNKNOWN_OP),
+    }
 }
 
 /// [`Checked`] as the check reply JSON (see the module docs).

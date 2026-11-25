@@ -9,7 +9,7 @@
  * "sent"), and checks every page frame with one call
  * (cmux_agent_pane_policy_check). Default deny: a frame the policy does not
  * allow is refused. Every function may run on any thread at once. ABI
- * version 4 (3 had no "canonical_json" op; 2 had no
+ * version 4 (3 had no "canonical_json" or "prompt_*" ops; 2 had no
  * cmux_agent_pane_policy_check_gesture, no "click_only"
  * or "click_window_ms" in "policy", no "needs_click" in the facts and no
  * "transport.gesture_required" refuse; 1 had no "is_known_allow", "pick",
@@ -101,8 +101,8 @@ int32_t cmux_agent_pane_policy_filter_reply(const uint8_t *method, size_t method
 
 /* One JSON op; request is a JSON object (or empty for {}); *out gets the
  * reply object. pane may be NULL for "policy", "refusal_frame", "raw_id",
- * "pick", "own_prompt_id", "canonical_digest", "canonical_json" and
- * "service_wait"; the others
+ * "pick", "own_prompt_id", "canonical_digest", "canonical_json", the
+ * "prompt_*" ops and "service_wait"; the others
  * need it.
  *   add {session} -> {}               sent {method, id?, handoff?, owned?} -> {}
  *   contains {session} -> {contains}  is_unstarted -> {unstarted}
@@ -120,6 +120,14 @@ int32_t cmux_agent_pane_policy_filter_reply(const uint8_t *method, size_t method
  *   canonical_digest {value} -> {digest: hex|null}
  *   canonical_json {value} -> {json: text|null}
  *     (the canonical JSON text canonical_digest hashes; null: none)
+ *   prompt_scrub {text, prefix?} -> {text}   (secret shapes redacted; prefix:
+ *     only the first 16 KiB characters)
+ *   prompt_visible {text} -> {text}          prompt_cut {text, limit} -> {text}
+ *   prompt_shown_command {value?} -> {command|null}
+ *   prompt_input_summary {input} -> {summary: {fields, truncated}|null}
+ *   prompt_option {allow, offered} / prompt_once_option {allow, offered} /
+ *     prompt_always_option {offered} -> {option|null}
+ *   prompt_read {request} -> {is_question, is_tool_permission, question, summary}
  *   service_wait {process_alive, socket_accepts}
  *     -> {state: "busy"|"starting"|"down", restart}
  *     (the pane's line while it waits; Restart only when down) */
