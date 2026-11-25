@@ -8858,7 +8858,7 @@ CmuxNextPalette	class	UserDefaultsFrecencyPersistence	0	MIRROR	0	100	Packages/ma
 CmuxNextPalette	protocol	FrecencyPersisting	0	MIRROR	0	100	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/FrecencyPersistence.swift	local save/load of frecency history (daemon owns)
 CmuxNextPalette	extension	FrecencyStore	0	PLATFORM	0	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/FrecencyStore+RankerHistory.swift	encodes history JSON for the ranker FFI off main
 CmuxNextPalette	extension	PaletteModel	0	PLATFORM	0	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/FrecencyStore+RankerHistory.swift	from extension FrecencyStore:3: encodes history JSON for the ranker FFI off main
-CmuxNextPalette	struct	AgentTranscriptText	0	LOGIC	100	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/GlobalSearch/AgentTranscriptText.swift	agent transcript text extraction for global search
+CmuxNextPalette	struct	AgentTranscriptText	0	PLATFORM	0	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/GlobalSearch/AgentTranscriptText.swift	bridge to the Rust transcript reader (cmux-palette-ranker src/transcript.rs)
 CmuxNextPalette	class	PaletteLiveRead	0	PLATFORM	0	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/GlobalSearch/PaletteLiveRead.swift	from class PaletteLiveRead:7: async read helper kept while page is open
 CmuxNextPalette	struct	GoToPaletteRows	0	LOGIC	100	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/GoToPaletteRows.swift	Open/Ask Agent rows when query names a path or URL
 CmuxNextPalette	class	KeyboardShortcutsPaletteProvider	0	LOGIC	100	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/KeyboardShortcutsPaletteProvider.swift	shortcut-words search over actions
