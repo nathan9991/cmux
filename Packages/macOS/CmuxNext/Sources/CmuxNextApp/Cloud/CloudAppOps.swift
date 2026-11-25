@@ -69,8 +69,8 @@ func cloudTryAnotherApproach(chat key: String, session expected: String, through
                          parentLabel: "Try another approach · \(place.workspaceName)")
         },
         forkMachine: { plan in
-            try await CloudTryAnotherApproach.copyMachine(plan) { op, arg, value, answers in
-                try await services.cloud.machineChange(op, [arg: .string(value)], answers: answers, allow: { true })
+            try await CloudTryAnotherApproach.copyMachine(plan) { op, arg, value, answers, key in
+                try await services.cloud.machineChange(op, [arg: .string(value)], answers: answers, key: key, allow: { true })
             }
         },
         forkTranscript: { plan, childMachine in

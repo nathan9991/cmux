@@ -15,7 +15,7 @@ struct CloudTryAnotherApproachCopyTests {
 
     @Test func copiesTheSourceMachineBySnapshotThenRestore() async throws {
         var calls: [String] = []
-        let child = try await CloudTryAnotherApproach.copyMachine(plan) { op, arg, value, answers in
+        let child = try await CloudTryAnotherApproach.copyMachine(plan) { op, arg, value, answers, _ in
             calls.append("\(op) \(arg)=\(value) -> \(answers)")
             return op == "cloud.snapshot.create" ? "snap_1" : "vm_child000000000000000"
         }
@@ -30,7 +30,7 @@ struct CloudTryAnotherApproachCopyTests {
         let fork = CloudTryAnotherApproach(
             prepare: { [plan] _, _ in plan },
             forkMachine: { plan in
-                try await CloudTryAnotherApproach.copyMachine(plan) { op, _, _, _ in op == "cloud.snapshot.create" ? "snap_1" : nil }
+                try await CloudTryAnotherApproach.copyMachine(plan) { op, _, _, _, _ in op == "cloud.snapshot.create" ? "snap_1" : nil }
             },
             forkTranscript: { _, _ in Issue.record("no transcript fork without a child machine"); return "" },
             openChild: { _, _, _ in Issue.record("no child chat without a child machine"); return "" })
@@ -42,9 +42,28 @@ struct CloudTryAnotherApproachCopyTests {
         }
     }
 
+    /// A retry of the same fork (a failed child wait, a second click) sends the same keys, so the backend answers the
+    /// first attempt's snapshot and machine instead of billing another copy; another turn's fork is another copy.
+    @Test func aRetryOfTheSameForkSendsTheSameKeys() async throws {
+        func keys(_ plan: CloudTryAnotherApproach.Plan) async throws -> [String] {
+            var keys: [String] = []
+            _ = try await CloudTryAnotherApproach.copyMachine(plan) { op, _, _, _, key in
+                keys.append(key); return op == "cloud.snapshot.create" ? "snap_1" : "vm_child000000000000000"
+            }
+            return keys
+        }
+        let first = try await keys(plan), retry = try await keys(plan)
+        #expect(first == ["try-parent-session-4:snapshot", "try-parent-session-4:restore"])
+        #expect(retry == first)
+        let laterTurn = CloudTryAnotherApproach.Plan(
+            workspace: plan.workspace, sourceMachine: plan.sourceMachine, session: plan.session, harness: plan.harness,
+            throughSeq: 6, clientKey: "try-parent-session-6", parentLabel: plan.parentLabel)
+        #expect(Set(try await keys(laterTurn)).isDisjoint(with: first))
+    }
+
     @Test func aSnapshotWithNoIDRestoresNothing() async throws {
         var ops: [String] = []
-        let child = try await CloudTryAnotherApproach.copyMachine(plan) { op, _, _, _ in ops.append(op); return nil }
+        let child = try await CloudTryAnotherApproach.copyMachine(plan) { op, _, _, _, _ in ops.append(op); return nil }
         #expect(ops == ["cloud.snapshot.create"])
         #expect(child.machineId == nil)
     }
