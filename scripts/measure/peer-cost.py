@@ -252,7 +252,10 @@ def cold_start(acpmux, peers, secs, keep):
         seen, tunnel_rss = {}, {}
         series, all_up_at, sample_row = [], None, None
         last_rpc = 0
+        mark_cpu = None  # CPU at two thirds of the window: the rest is the idle, steady-state cost
         while time.time() - t0 < secs:
+            if mark_cpu is None and time.time() - t0 >= secs * 2 / 3:
+                mark_cpu = (time.time() - t0, tree_cpu(near.pid))
             kids = children_map()
             live = [d for d in descendants(near.pid, kids) if (stat_of(d) or (0, 0, 0, ""))[3] == "ssh"]
             tun = 0
@@ -276,6 +279,9 @@ def cold_start(acpmux, peers, secs, keep):
                     all_up_at = round(now, 1)
             time.sleep(0.05)
         near_cpu = tree_cpu(near.pid)
+        steady = None
+        if mark_cpu:
+            steady = round((near_cpu - mark_cpu[1]) / max(1e-9, (time.time() - t0) - mark_cpu[0]) * 100, 2)
         own = stat_of(near.pid)
         far_cpu = sum(tree_cpu(p.pid) for p in (fleet.sshd, fleet.far)) - far_cpu0
         daemon_rss, hwm = rss_kb(near.pid), rss_kb(near.pid, "VmHWM")
@@ -288,6 +294,7 @@ def cold_start(acpmux, peers, secs, keep):
         out = {
             "peers": peers, "secs": secs, "ssh_spawned": spawned, "ssh_tunnels": tunnels, "ssh_token_reads": spawned - tunnels,
             "peak_concurrent_ssh": peak_conc, "peak_concurrent_tunnels": peak_tunnels,
+            "steady_cpu_percent_of_one_core_last_third": steady,
             "daemon_own_cpu_s": round(own[1], 2) if own else None,
             "total_cpu_s_near": round(near_cpu, 2), "far_cpu_s_sshd_and_far_daemon": round(far_cpu, 2),
             "daemon_rss_mb_final": round((daemon_rss or 0) / 1024, 1), "daemon_rss_mb_peak": round(max(hwm or 0, peak_daemon_rss) / 1024, 1),
