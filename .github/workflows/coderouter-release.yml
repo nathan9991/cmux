@@ -647,7 +647,7 @@ jobs:
       wheel_sha256: ${{ steps.verified.outputs.wheel_sha256 }}
     steps:
       - name: Download the Linux build
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: coderouter-build-linux-x64
           path: ${{ runner.temp }}/linux-build
@@ -692,7 +692,7 @@ jobs:
         with:
           node-version: "22.23.4"
       - name: Download native build outputs
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           pattern: coderouter-build-*
           path: dist
