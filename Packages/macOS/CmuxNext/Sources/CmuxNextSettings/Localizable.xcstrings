@@ -231266,6 +231266,126 @@
         }
       }
     },
+    "settings.cloud.vault.enabled": {
+      "comment": "Settings row title: turns the end-to-end encrypted cmux vault on for this Mac.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sync Secrets with the cmux Vault"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Geheimnisse mit dem cmux-Tresor synchronisieren"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Synchroniser les secrets avec le coffre cmux"
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "مزامنة الأسرار مع خزنة cmux"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sincronizar secretos con la bóveda de cmux"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用 cmux 保險庫同步機密"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用 cmux 保险库同步机密"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "cmux 보관함으로 비밀 동기화"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "cmux 保管庫でシークレットを同期"
+          }
+        }
+      }
+    },
+    "settings.cloud.vault.enabled.help": {
+      "comment": "Settings row help for the cmux vault setting.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your secrets and env values, sealed to your devices and Cloud machines; the server can't read them. On adds this Mac; off stops syncing here and deletes nothing."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deine Geheimnisse und Umgebungswerte, versiegelt für deine Geräte und Cloud-Maschinen; der Server kann sie nicht lesen. Ein fügt diesen Mac hinzu; Aus beendet die Synchronisierung hier und löscht nichts."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vos secrets et variables d’environnement, scellés pour vos appareils et machines Cloud ; le serveur ne peut pas les lire. Activé ajoute ce Mac ; désactivé arrête la synchronisation ici sans rien supprimer."
+          }
+        },
+        "ar": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "أسرارك وقيم البيئة، مختومة لأجهزتك وأجهزة Cloud؛ لا يستطيع الخادم قراءتها. التشغيل يضيف هذا الـ Mac، والإيقاف يوقف المزامنة هنا دون حذف أي شيء."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tus secretos y valores de entorno, sellados para tus dispositivos y máquinas de Cloud; el servidor no puede leerlos. Activado añade este Mac; desactivado detiene la sincronización aquí y no borra nada."
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你的機密與環境變數值，只為你的裝置與 Cloud 機器加密封存；伺服器無法讀取。開啟會加入這台 Mac；關閉會停止在此同步，不刪除任何內容。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你的机密和环境变量值，只为你的设备和 Cloud 机器加密封存；服务器无法读取。打开会加入这台 Mac；关闭会停止在此同步，不删除任何内容。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "비밀과 환경 변수 값을 내 기기와 Cloud 머신용으로 봉인하며 서버는 읽을 수 없습니다. 켜면 이 Mac을 추가하고, 끄면 여기서 동기화를 멈추며 아무것도 삭제하지 않습니다."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "シークレットと環境変数の値をデバイスと Cloud マシン向けに封印し、サーバーは読めません。オンでこの Mac を追加し、オフでここでの同期を停止します。何も削除しません。"
+          }
+        }
+      }
+    },
     "settings.remote.ultra": {
       "extractionState": "manual",
       "localizations": {
