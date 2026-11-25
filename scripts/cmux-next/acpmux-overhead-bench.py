@@ -551,6 +551,10 @@ def raw_antigravity(env, cwd, keep=None):
 
 # Antigravity's CLI: `agy` on PATH, or ACPMUX_BENCH_AGY (its installer may put it outside PATH).
 AGY = os.environ.get("ACPMUX_BENCH_AGY") or "agy"
+if os.environ.get("ACPMUX_BENCH_AGY"):
+    # Raw children change cwd to their scratch folder; resolve the override here,
+    # before either side starts, so both launch the same executable.
+    AGY = os.path.abspath(shutil.which(AGY) or AGY)
 
 RAW = {"claude": raw_claude, "codex": raw_codex, "opencode": raw_opencode, "antigravity": raw_antigravity}
 
