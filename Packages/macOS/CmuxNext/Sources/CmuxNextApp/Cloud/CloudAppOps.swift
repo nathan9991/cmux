@@ -47,9 +47,8 @@ extension AppServices {
             place: { [weak self] chat, session in self.flatMap { cloudChatPlace(chat: chat, session: session, services: $0) }.map { ($0.workspace, $0.machine) } },
             connection: { [weak self] in self?.machines.local.connection },
             credential: { [weak self] in
-                guard let cloud = self?.cloud else { throw CancellationError() }
-                let team = cloud.auth.teamID // the access token's team: the platform refuses another (403)
-                return .init(api: cloud.auth.configuration.workspaceAPIBaseURL().absoluteString, accessToken: try await cloud.auth.tokens().access, team: team)
+                guard let cloud = self?.cloud, let access = await cloud.auth.machineRoutesToken(identity: cloud.installIdentity) else { throw CancellationError() } // a cmux access token: the platform refuses the session token (401)
+                return .init(api: cloud.auth.configuration.workspaceAPIBaseURL().absoluteString, accessToken: access, team: await cloud.installIdentity.installTeam())
             })
     }
 }
@@ -71,8 +70,9 @@ func cloudTryAnotherApproach(chat key: String, session expected: String, through
         },
         forkMachine: { plan in
             let owner = CloudOwnerAPIClient(
-                baseURL: services.cloud.auth.configuration.workspaceAPIBaseURL(), accessToken: { try await services.cloud.auth.tokens().access },
-                teamID: { [auth = services.cloud.auth] in await auth.teamID }, buildSpace: services.cloud.configuration.buildSpace, machineIO: services.cloud.auth.machineIO)
+                baseURL: services.cloud.auth.configuration.workspaceAPIBaseURL(),
+                accessToken: { guard let token = await services.cloud.auth.machineRoutesToken(identity: services.cloud.installIdentity) else { throw CloudAPIError.notSignedIn }; return token },
+                teamID: { [identity = services.cloud.installIdentity] in await identity.installTeam() }, buildSpace: services.cloud.configuration.buildSpace, machineIO: services.cloud.auth.machineIO)
             let children = try await owner.forkRun(workspace: plan.workspace, clientKey: plan.clientKey,
                                                    sourceMachine: plan.sourceMachine, session: plan.session,
                                                    harnesses: [plan.harness])
