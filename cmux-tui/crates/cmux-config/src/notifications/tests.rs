@@ -39,18 +39,18 @@ fn paths(diagnostics: &[Diagnostic]) -> BTreeSet<&str> {
 
 #[test]
 fn each_notification_has_an_event() {
-    use Level::*;
-    use SoundEvent::*;
+    use Level::{Error as LError, Info, Warning};
+    use SoundEvent::{Bell, Error, Finished, Message, NeedsInput};
     for (source, level, event) in [
         (Source::Agent, Info, Finished),
         (Source::Agent, Warning, NeedsInput),
-        (Source::Agent, Level::Error, SoundEvent::Error),
+        (Source::Agent, LError, Error),
         (Source::Terminal, Info, Bell),
         (Source::Terminal, Warning, Bell),
-        (Source::Terminal, Level::Error, SoundEvent::Error),
+        (Source::Terminal, LError, Error),
         (Source::Cli, Info, Message),
         (Source::Cli, Warning, NeedsInput),
-        (Source::Cli, Level::Error, SoundEvent::Error),
+        (Source::Cli, LError, Error),
     ] {
         assert_eq!(SoundEvent::of(source, level), event, "{source:?} {level:?}");
     }
