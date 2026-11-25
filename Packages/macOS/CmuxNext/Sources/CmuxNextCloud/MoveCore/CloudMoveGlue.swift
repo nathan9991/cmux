@@ -151,8 +151,10 @@ public struct CloudTryAnotherApproach: Sendable {
         let plan = try prepare(chat, throughSeq)
         let child = try await forkMachine(plan)
         guard let childMachine = child.machineId else {
+            // A failed child says why (the platform's `error`), not only that no machine came back.
             throw NSError(domain: "cloud.tryAnotherApproach", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "Cloud did not return a child machine"])
+                          userInfo: [NSLocalizedDescriptionKey: child.error.map { "Cloud could not make the copy: \($0)" }
+                              ?? "Cloud did not return a child machine"])
         }
         let childSession = try await forkTranscript(plan, childMachine)
         let childTab = try await openChild(plan, childMachine, childSession)

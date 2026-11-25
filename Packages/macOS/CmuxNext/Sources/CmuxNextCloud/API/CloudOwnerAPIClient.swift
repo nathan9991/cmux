@@ -242,14 +242,26 @@ public struct CloudOwnerAPIClient: Sendable {
         catch let error as URLError where error.code == .timedOut { throw CloudAPIError.timedOut("/v1/workspaces/\(workspace)/\(action)") }
         catch { throw CloudAPIError.transport(error.localizedDescription) }
         guard let http = response as? HTTPURLResponse else { throw CloudAPIError.transport("no HTTP response") }
-        let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        guard (200..<300).contains(http.statusCode), object?["ok"] as? Bool == true, let value = object?["value"] else {
-            let error = object?["error"] as? [String: Any]
-            throw CloudAPIError.http(status: http.statusCode, code: error?["code"] as? String, message: error?["message"] as? String)
-        }
         let path = "/v1/workspaces/\(workspace)/\(action)"
-        guard let reply = try? JSONSerialization.data(withJSONObject: value) else { throw CloudAPIError.decoding("\(path): not JSON") }
-        return try CloudMachineRules().answer(reply, as: T.self, context: path)
+        return try CloudMachineRules().answer(Self.workspaceReply(status: http.statusCode, data: data, path: path), as: T.self, context: path)
+    }
+
+    /// The value of a platform workspace route's answer (`status`, `data`), as JSON: cmux-platform answers
+    /// the value itself (`ForkRun`), a body wrapped as the Worker's `{ok: true, value}` is read too. A
+    /// refusal throws ``CloudAPIError/http(status:code:message:action:traceId:)`` with the code and message
+    /// of `{error: {code, message}}` or of the platform's tagged error (`{_tag, code, message}`).
+    static func workspaceReply(status: Int, data: Data, path: String) throws -> Data {
+        let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        guard (200..<300).contains(status), let object, object["ok"] as? Bool != false else {
+            let error = (object?["error"] as? [String: Any]) ?? object
+            throw CloudAPIError.http(status: status, code: error?["code"] as? String, message: error?["message"] as? String)
+        }
+        let value = object["ok"] as? Bool == true ? object["value"] : object
+        guard let value, JSONSerialization.isValidJSONObject(value),
+              let reply = try? JSONSerialization.data(withJSONObject: value) else {
+            throw CloudAPIError.decoding("\(path): not JSON")
+        }
+        return reply
     }
 
     /// No cache, no cookies, and redirects refused: the Stack bearer never follows one.
