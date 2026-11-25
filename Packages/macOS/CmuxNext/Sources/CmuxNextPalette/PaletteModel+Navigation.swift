@@ -15,7 +15,7 @@ extension PaletteModel {
             let next = queue.removeFirst()
             let previousLevelID = nav.top?.id
             let previousQuery = nav.top?.query
-            let effects = navigation.reduce(&nav, next)
+            let effects = navCore.reduce(next, into: &nav)
             // A held Cmd-W belongs to the page and query where it was pressed.
             // Cancel before effects start a replacement search; a refresh of
             // the same page and query still honors the pending close.
