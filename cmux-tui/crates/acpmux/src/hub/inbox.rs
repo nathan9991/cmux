@@ -1071,20 +1071,51 @@ fn earliest_due(new: &[&Item]) -> u64 {
 /// deadline, and the soonest one's (module docs, "Deadlines"). NOW reads `inboxOverdue` from
 /// `acpmux ls --live --fields` in one call and counts each such session red.
 pub(super) fn deadline_row(session: &Session) -> (usize, Option<u64>) {
-    deadline_counts(&session.inbox().items, now_ms())
+    let now = now_ms();
+    let meta = session.meta();
+    let lapsed = super::cold_wake::coldness(&meta, now).is_some();
+    deadline_counts(&session.inbox().items, now, |i| quiet(&session.id, &meta, lapsed, i))
 }
 
-fn deadline_counts(items: &[Item], now: u64) -> (usize, Option<u64>) {
+fn deadline_counts(
+    items: &[Item],
+    now: u64,
+    is_quiet: impl Fn(&Item) -> bool,
+) -> (usize, Option<u64>) {
     let mut overdue = 0;
     let mut due_at: Option<u64> = None;
     for item in items.iter().filter(|i| !i.noticed && !folded(i)) {
-        let due = item.due();
+        let due = due_for(item, is_quiet(item));
         if due < now {
             overdue += 1;
         }
         due_at = Some(due_at.map_or(due, |d| d.min(due)));
     }
     (overdue, due_at)
+}
+
+/// Whether `item`, new in the inbox of chat `session_id` (`meta`), waits for the chat's next turn
+/// instead of waking it: the chat's prompt cache lapsed (`lapsed`, `cold_wake.rs` coldness), and
+/// the inbox reader rated it background or noise ([`reader::quiet`]). A blocker, a FIRE, a page
+/// or fold, a message from the chat's parent or delegator, and one that waited for this machine
+/// wake as their class says. Its deadline is then an FYI's ([`due_for`]).
+fn quiet(session_id: &str, meta: &SessionMeta, lapsed: bool, item: &Item) -> bool {
+    lapsed
+        && !item.fire
+        && !item.waited
+        && !item.class.urgent()
+        && item.verdict.is_none()
+        && !controls(meta, item.from_session.as_deref())
+        && reader::quiet(session_id, &item.prompt_id)
+}
+
+/// `item`'s deadline ([`Item::due`]), or an FYI's when it is [`quiet`] (`is_quiet`).
+fn due_for(item: &Item, is_quiet: bool) -> u64 {
+    if is_quiet {
+        crate::prompt_class::due_at(PromptClass::Fyi, item.at, item.within)
+    } else {
+        item.due()
+    }
 }
 
 fn folded(item: &Item) -> bool {
@@ -1914,7 +1945,23 @@ impl Hub {
                             // have gone into that turn. FYIs alone are not: they would have
                             // waited there too, so the hold lets go of them and they wait for the
                             // flush or the next notice.
-                            let waking = new.iter().filter(|i| wakes(&meta, i)).map(|i| i.at).min();
+                            // A cold chat is not woken for what the inbox reader rated background
+                            // or noise (`inbox_reader.rs` [`reader::quiet`]): such a message
+                            // waits for the chat's next turn, at the latest an FYI's deadline. Each
+                            // cold wake rewrites the whole context: 24 h to 2026-11-25 13:00Z, 49
+                            // hosts, inbox notices woke cold chats for 160-190M tokens, and the woken
+                            // turn only replied (no tool call) in 10-28% of them. Leo, 2026-11-25
+                            // (desktop-zoe's brief): notices that need no action "shouldn't wake a
+                            // session: queue them for its next wake". A blocker, a FIRE, a page, a
+                            // message from the chat's parent or delegator, and one that waited for
+                            // this machine wake as before.
+                            let lapsed = super::cold_wake::coldness(&meta, now).is_some();
+                            let quiet = |i: &Item| quiet(&session.id, &meta, lapsed, i);
+                            let waking = new
+                                .iter()
+                                .filter(|i| wakes(&meta, i) && !quiet(i))
+                                .map(|i| i.at)
+                                .min();
                             // No flush sooner than a message's deadline (module docs, "Deadlines")
                             // in an idle chat off the coordinator list. Each flush was a
                             // turn of its own [`FLUSH_MS`] on, past a 5-minute prompt cache, so a
@@ -1937,7 +1984,13 @@ impl Hub {
                             // Every held message's deadline (module docs, "Deadlines"): the
                             // oldest due one wakes the chat, and its notice carries every new
                             // message, so a quiet chat takes one turn per deadline at most.
-                            let flush = judged.min(earliest_due(&new));
+                            let flush = judged.min(
+                                new.iter()
+                                    .filter(|i| !folded(i))
+                                    .map(|i| due_for(i, quiet(i)))
+                                    .min()
+                                    .unwrap_or(u64::MAX),
+                            );
                             // A blocker or a fire notice wakes after the burst window; anything
                             // else that wakes a chat whose prompt cache lapsed waits for its cold
                             // batch (`cold_wake.rs`), and goes in with what else came meanwhile.
