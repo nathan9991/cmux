@@ -115,6 +115,7 @@ import { githubFolder, githubFolderRepo } from "./githubRepos";
 import { setFolderUseTimes } from "./addedRepos";
 import { useSendAfterCheckout } from "./sendAfterCheckout";
 import { useSessionCommands } from "./newtab/useSessionCommands";
+import { rememberFolderCommands } from "./newtab/folderCommands";
 import { shownTemplate } from "./newtab/templates";
 import { holdNewTabAttachments } from "./newtab/remoteAttachmentDraft";
 import { startNewTabTransition } from "./newtab/startTransition";
@@ -8761,6 +8762,13 @@ function AcpmuxPane({ initialChat }: { initialChat?: InitialChat }) {
     readSessionCommands,
     watchSessionCommands,
   );
+  // The deferred chat's list, kept for its agent and folder: the next New Tab there lists it at once,
+  // before its own deferred chat answers (newtab/folderCommands.ts).
+  const commandIntent = switchView.intent;
+  useEffect(() => {
+    if (!commandSession || !pendingCommands?.length || commandIntent?.sessionId !== commandSession) return;
+    rememberFolderCommands(commandIntent.harness, commandIntent.cwd, pendingCommands);
+  }, [commandSession, pendingCommands, commandIntent]);
   const inspectorHiddenSurface = quick || showNewTab;
   inspectorHiddenSurfaceRef.current = inspectorHiddenSurface;
   useEffect(() => {

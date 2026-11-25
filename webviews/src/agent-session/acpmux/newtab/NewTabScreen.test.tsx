@@ -16,6 +16,7 @@ import { proseMirrorGlobals } from "../promptFieldTesting";
 import { inlineToken, type ComposerAttachment } from "../attachments";
 import { translate } from "../i18n";
 import { toolSlashCommands } from "../toolMentions";
+import { rememberFolderCommands } from "./folderCommands";
 import { CMUX_PASS_THROUGH, CmuxCommandRefused } from "../cmuxCommands";
 import { seedLastPicks } from "../lastPick";
 import { EMPTY_OMNIBAR } from "../omnibar";
@@ -1044,6 +1045,41 @@ test("the `/` menu opens mid-prompt with the skills and writes the pick in place
   expect([...container.querySelectorAll(".nt-field .acpmux-slash-token")].map((token) => token.textContent)).toEqual([
     "/review-pr",
   ]);
+});
+
+test("before the agent's deferred chat answers, `/` lists the skills it gave last time for this folder", async () => {
+  const had = "localStorage" in scope;
+  const before = scope.localStorage;
+  scope.localStorage = dom!.window.localStorage;
+  try {
+    rememberFolderCommands("claude", "/Users/you/src/cmux", [
+      { name: "prime", description: "", source: "skill" },
+      { name: "issues", description: "", source: "skill" },
+    ]);
+    await act(async () => {
+      root!.render(
+        <NewTabScreen
+          {...firstRunProps}
+          snapshot={noChat([], { commands: [{ name: "model", description: "", source: "cmux" }] })}
+          lastAgent="claude"
+          cwd="/Users/you/src/cmux"
+          startCwd="/Users/you/src/cmux"
+          projects={[{ cwd: "/Users/you/src/cmux", label: "cmux" }]}
+        />,
+      );
+    });
+    const names = () =>
+      [...container.querySelectorAll("#acpmux-slash-menu [role='option'] .acpmux-slash-name")].map((row) =>
+        row.textContent?.trim(),
+      );
+    await typePrompt("use this /");
+    expect(names()).toEqual(["/prime", "/issues"]);
+    await typePrompt("/");
+    expect(names()).toEqual(["/model", "/prime", "/issues"]);
+  } finally {
+    if (had) scope.localStorage = before;
+    else delete scope.localStorage;
+  }
 });
 
 test("a Codex skill typed without its `$` goes to the agent as `/$name`, other text as typed", async () => {

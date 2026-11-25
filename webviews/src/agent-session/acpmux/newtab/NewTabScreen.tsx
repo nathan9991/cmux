@@ -147,6 +147,7 @@ import { isStashKey, useDraftStash } from "../composer/useDraftStash";
 import { ComposerListAnchor, ComposerListLayer } from "../backdropLayer";
 import { mentionQuery } from "../mentionMenuModel";
 import { toolMentionsIn, isToolCommand } from "../toolMentions";
+import { folderCommands, withFolderCommands } from "./folderCommands";
 import {
   applyCommand,
   insertsText,
@@ -1175,9 +1176,17 @@ export function NewTabScreen(props: Props) {
   const commandQuery = commandAt?.query;
   // The `/` menu's commands: the agent's, cmux's and the extensions'. Computer use and browser use
   // (toolMentions.ts) are plugins, listed only after `@` (Lucas 2026-11-24).
+  // Until the agent's deferred chat answers (its start can take seconds), the list it gave last time
+  // for this folder (folderCommands.ts); its answer replaces it.
+  const keptCommands = useMemo(
+    () => (harness ? folderCommands(harness, chatFolder) : undefined),
+    // Read again when the page's list changes: another New Tab may have kept a newer one.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [harness, chatFolder, snapshot.commands],
+  );
   const slashCommands = useMemo(
-    () => (snapshot.commands ?? []).filter((command) => !isToolCommand(command)),
-    [snapshot.commands],
+    () => withFolderCommands(snapshot.commands ?? [], keptCommands).filter((command) => !isToolCommand(command)),
+    [snapshot.commands, keptCommands],
   );
   // The person's saved prompts (savedPrompts.ts) first, as in the chat composer; read again as the list opens.
   const savedPrompts = useSavedPrompts();
