@@ -226,6 +226,13 @@ public final class PaletteNavCore {
 
     // MARK: Calls
 
+    /// Answers one stateless request (`tabSearchRows`) on a handle of its own.
+    nonisolated static func answer(_ request: [String: Any]) -> Any? {
+        let handle = cmux_palette_nav_new()
+        defer { cmux_palette_nav_free(handle) }
+        return call(handle, request)
+    }
+
     /// Sends one JSON request and parses the answer; nil (and a log line) when the core refuses it.
     nonisolated private static func call(_ handle: OpaquePointer?, _ request: [String: Any]) -> Any? {
         guard let handle, let data = try? JSONSerialization.data(withJSONObject: request) else { return nil }

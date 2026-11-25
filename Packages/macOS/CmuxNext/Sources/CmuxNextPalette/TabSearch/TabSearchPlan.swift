@@ -27,63 +27,45 @@ public nonisolated struct TabSearchSection: Sendable, Hashable {
     public static let closedOrder = 1_000_000
 }
 
-/// Builds the Search Tabs rows from entries (pure; the provider, the
-/// control method and the tests share it).
-///
-/// Open tabs come first. `recent` and `compact` list them by last use with
-/// the current tab on top (the page then selects the second row, so Return
-/// switches back to the previous tab); `grouped` lists them by window and
-/// workspace in layout order. Recently closed tabs follow, newest first:
-/// `closedListed` of them before the user types, up to `closedSearchable`
-/// for a query.
+/// Builds the Search Tabs rows from entries (the provider, the control
+/// method and the tests share it). The rules run in Rust
+/// (cmux-palette-ranker src/tab_search.rs, `tabSearchRows` through
+/// `PaletteNavCore`): open tabs first, by last use with the current tab on
+/// top (`recent`, `compact`; the page then selects the second row, so Return
+/// switches back) or by window and workspace in layout order (`grouped`);
+/// recently closed tabs follow, newest first, 10 listed before typing (5
+/// compact) and 50 for a query. This side passes the platform text: a closed
+/// tab's relative time, the abbreviated folder and the URL's host.
 public nonisolated enum TabSearchPlan {
-    public static let closedListed = 10
-    public static let closedListedCompact = 5
-    public static let closedSearchable = 50
-    /// Ranking boost of the most recently used tab; each older tab gets
-    /// `recencyStep` less, down to zero.
-    public static let recencyBoost = 16
-    public static let recencyStep = 2
-
     public static func rows(_ entries: [TabSearchEntry], style: TabSearchStyle, now: Date) -> [TabSearchRow] {
-        // Ids are unique per kind of row; a repeat (two machines reusing an
-        // id) keeps its first entry rather than listing a row twice.
-        var seenOpen = Set<String>()
-        var seenClosed = Set<String>()
-        let open = entries.filter { !$0.isClosed && seenOpen.insert($0.id).inserted }
-        let closed = entries.filter { $0.isClosed && seenClosed.insert($0.id).inserted }.sorted(by: newestFirst).prefix(closedSearchable)
-        var rows: [TabSearchRow] = []
-        let byRecency = open.sorted(by: mostRecentFirst)
-        let rankOf = Dictionary(byRecency.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let openSection = TabSearchSection(id: "tabSearch.open", title: PaletteStrings.tabSearchOpenSection, order: 0)
-        switch style {
-        case .recent, .compact:
-            for entry in byRecency {
-                rows.append(row(entry, section: openSection, style: style, rank: rankOf[entry.id] ?? 0, now: now))
-            }
-        case .grouped:
-            var groupOrder: [String: Int] = [:]
-            for entry in open.sorted(by: { $0.order < $1.order }) {
-                let key = groupKey(entry)
-                let order = groupOrder[key] ?? {
-                    let next = groupOrder.count
-                    groupOrder[key] = next
-                    return next
-                }()
-                let section = TabSearchSection(id: "tabSearch.group.\(key)", title: groupTitle(entry), order: order)
-                rows.append(row(entry, section: section, style: style, rank: rankOf[entry.id] ?? 0, now: now))
-            }
+        let request: [String: Any] = [
+            "op": "tabSearchRows",
+            "style": style.rawValue,
+            "strings": [
+                "current": PaletteStrings.current,
+                "untitled": PaletteStrings.tabSearchUntitled,
+                "openSection": PaletteStrings.tabSearchOpenSection,
+                "closedSection": PaletteStrings.tabSearchClosedSection,
+                "kindTerminal": PaletteStrings.tabSearchKindTerminal,
+                "kindBrowser": PaletteStrings.tabSearchKindBrowser,
+                "kindTab": PaletteStrings.tabKeyword,
+            ],
+            "entries": entries.map { entry($0, now: now) },
+        ]
+        guard let answer = PaletteNavCore.answer(request) as? [String: Any],
+              let rows = answer["rows"] as? [[String: Any]] else { return [] }
+        return rows.compactMap { row in
+            guard let index = row["entry"] as? Int, entries.indices.contains(index),
+                  let section = row["section"] as? [String: Any] else { return nil }
+            return TabSearchRow(
+                entry: entries[index],
+                section: TabSearchSection(id: section["id"] as? String ?? "", title: section["title"] as? String ?? "",
+                                          order: section["order"] as? Int ?? 0),
+                title: row["title"] as? String ?? "", subtitle: row["subtitle"] as? String,
+                accessory: row["accessory"] as? String, keywords: row["keywords"] as? [String] ?? [],
+                rankBias: row["rankBias"] as? Int ?? 0,
+                isVisibleWhenQueryEmpty: row["isVisibleWhenQueryEmpty"] as? Bool ?? true)
         }
-        let closedSection = TabSearchSection(id: "tabSearch.closed", title: PaletteStrings.tabSearchClosedSection,
-                                             order: TabSearchSection.closedOrder)
-        let listed = style == .compact ? closedListedCompact : closedListed
-        for (index, entry) in closed.enumerated() {
-            var closedRow = row(entry, section: closedSection, style: style, rank: index, now: now)
-            closedRow.rankBias = 0
-            closedRow.isVisibleWhenQueryEmpty = index < listed
-            rows.append(closedRow)
-        }
-        return rows
     }
 
     /// The row the page selects before the user types: the second one when
@@ -94,81 +76,23 @@ public nonisolated enum TabSearchPlan {
         return 1
     }
 
-    // MARK: Ordering
-
-    static func mostRecentFirst(_ lhs: TabSearchEntry, _ rhs: TabSearchEntry) -> Bool {
-        if lhs.isCurrent != rhs.isCurrent { return lhs.isCurrent }
-        switch (lhs.lastUsed, rhs.lastUsed) {
-        case let (l?, r?) where l != r: return l > r
-        case (.some, nil): return true
-        case (nil, .some): return false
-        default: return lhs.order < rhs.order
+    /// One entry as the Rust rows read it, with its platform text.
+    private static func entry(_ entry: TabSearchEntry, now: Date) -> [String: Any] {
+        func optional(_ value: String?) -> Any { value.map { $0 as Any } ?? NSNull() }
+        var json: [String: Any] = [
+            "id": entry.id, "kind": entry.kind.rawValue, "title": entry.title, "url": optional(entry.url),
+            "cwd": optional(entry.cwd), "process": optional(entry.process), "workspaceID": optional(entry.workspaceID),
+            "workspaceTitle": optional(entry.workspaceTitle), "windowTitle": optional(entry.windowTitle),
+            "machine": optional(entry.machine), "order": entry.order, "isClosed": entry.isClosed,
+            "isCurrent": entry.isCurrent, "host": optional(entry.host),
+        ]
+        if let lastUsed = entry.lastUsed { json["lastUsed"] = lastUsed.timeIntervalSinceReferenceDate }
+        if let cwd = entry.cwd, !cwd.isEmpty {
+            json["folder"] = abbreviatePath(cwd)
+            json["folderName"] = (cwd as NSString).lastPathComponent
         }
-    }
-
-    static func newestFirst(_ lhs: TabSearchEntry, _ rhs: TabSearchEntry) -> Bool {
-        let l = lhs.lastUsed ?? .distantPast
-        let r = rhs.lastUsed ?? .distantPast
-        return l != r ? l > r : lhs.order < rhs.order
-    }
-
-    // MARK: Row text
-
-    static func row(_ entry: TabSearchEntry, section: TabSearchSection, style: TabSearchStyle, rank: Int, now: Date) -> TabSearchRow {
-        let place = placeText(entry, short: style == .compact)
-        var subtitleParts: [String] = []
-        if let place { subtitleParts.append(place) }
-        if style == .recent, let workspace = entry.workspaceTitle, !workspace.isEmpty { subtitleParts.append(workspace) }
-        if style != .compact {
-            if let machine = entry.machine { subtitleParts.append(machine) }
-            if style == .recent, let window = entry.windowTitle { subtitleParts.append(window) }
-        }
-        let accessory: String? = switch entry.state {
-        case .open(true, _): PaletteStrings.current
-        case .open: style == .compact ? nil : entry.process
-        case .closed(let closedAt): relative(closedAt, now: now)
-        }
-        var keywords: [String] = []
-        if let url = entry.url { keywords.append(url) }
-        if let cwd = entry.cwd { keywords.append(cwd) }
-        if let process = entry.process { keywords.append(process) }
-        if let workspace = entry.workspaceTitle { keywords.append(workspace) }
-        if let machine = entry.machine { keywords.append(machine) }
-        keywords.append(kindWord(entry.kind))
-        return TabSearchRow(
-            entry: entry, section: section, title: entry.title.isEmpty ? PaletteStrings.tabSearchUntitled : entry.title,
-            subtitle: subtitleParts.isEmpty ? nil : subtitleParts.joined(separator: " · "), accessory: accessory,
-            keywords: keywords, rankBias: max(0, recencyBoost - recencyStep * rank), isVisibleWhenQueryEmpty: true)
-    }
-
-    /// The site of a page or the folder of a terminal: `github.com`,
-    /// `~/src/api` (`api` when short).
-    static func placeText(_ entry: TabSearchEntry, short: Bool) -> String? {
-        if let host = entry.host { return host }
-        if let url = entry.url, !url.isEmpty { return url }
-        guard let cwd = entry.cwd, !cwd.isEmpty else { return nil }
-        if short {
-            let name = (cwd as NSString).lastPathComponent
-            return name.isEmpty ? cwd : name
-        }
-        return abbreviatePath(cwd)
-    }
-
-    static func groupKey(_ entry: TabSearchEntry) -> String {
-        "\(entry.windowTitle ?? "")|\(entry.machine ?? "")|\(entry.workspaceID ?? "")"
-    }
-
-    static func groupTitle(_ entry: TabSearchEntry) -> String {
-        let workspace = entry.workspaceTitle.flatMap { $0.isEmpty ? nil : $0 } ?? PaletteStrings.tabSearchUntitled
-        return [entry.windowTitle, workspace, entry.machine].compactMap { $0 }.joined(separator: " · ")
-    }
-
-    static func kindWord(_ kind: TabSearchEntry.Kind) -> String {
-        switch kind {
-        case .terminal, .remoteTerminal: PaletteStrings.tabSearchKindTerminal
-        case .browser: PaletteStrings.tabSearchKindBrowser
-        case .other: PaletteStrings.tabKeyword
-        }
+        if case .closed(let closedAt) = entry.state { json["closedText"] = relative(closedAt, now: now) }
+        return json
     }
 
     static func relative(_ date: Date, now: Date) -> String {

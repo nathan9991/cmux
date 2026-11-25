@@ -9053,9 +9053,9 @@ CmuxNextPalette	class	TabSearchLiveUpdates	0	PLATFORM	0	0	Packages/macOS/CmuxNex
 CmuxNextPalette	extension	PalettePageSpec	0	PLATFORM	0	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/TabSearch/TabSearchPage.swift	from protocol TabSearchSource:9: tab search source seam
 CmuxNextPalette	extension	TabSearchSource	0	PLATFORM	0	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/TabSearch/TabSearchPage.swift	tab search source seam
 CmuxNextPalette	protocol	TabSearchSource	0	PLATFORM	0	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/TabSearch/TabSearchPage.swift	tab search source seam
-CmuxNextPalette	enum	TabSearchPlan	0	LOGIC	100	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/TabSearch/TabSearchPlan.swift	from struct TabSearchRow:5: Search Tabs rows, sections, text, order
-CmuxNextPalette	struct	TabSearchRow	0	LOGIC	100	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/TabSearch/TabSearchPlan.swift	Search Tabs rows, sections, text, order
-CmuxNextPalette	struct	TabSearchSection	0	LOGIC	100	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/TabSearch/TabSearchPlan.swift	from struct TabSearchRow:5: Search Tabs rows, sections, text, order
+CmuxNextPalette	enum	TabSearchPlan	0	PLATFORM	0	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/TabSearch/TabSearchPlan.swift	from struct TabSearchRow:5: bridge to the Rust Search Tabs rows (cmux-palette-ranker src/tab_search.rs) and their platform text
+CmuxNextPalette	struct	TabSearchRow	0	MIRROR	0	100	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/TabSearch/TabSearchPlan.swift	Search Tabs rows, sections, text, order (mirror of cmux-palette-ranker src/tab_search.rs)
+CmuxNextPalette	struct	TabSearchSection	0	MIRROR	0	100	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/TabSearch/TabSearchPlan.swift	from struct TabSearchRow:5: Search Tabs rows, sections, text, order (mirror of cmux-palette-ranker src/tab_search.rs)
 CmuxNextPalette	class	TabSearchRanker	0	MIXED	68	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/TabSearch/TabSearchRanker.swift	from struct TabSearchMatch:5: Rust ranker call 20; section order and entry build for tab.search 42
 CmuxNextPalette	struct	TabSearchMatch	0	MIXED	68	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/TabSearch/TabSearchRanker.swift	Rust ranker call 20; section order and entry build for tab.search 42
 CmuxNextPalette	class	TabSearchRowsProvider	0	LOGIC	100	0	Packages/macOS/CmuxNext/Sources/CmuxNextPalette/TabSearch/TabSearchRowsProvider.swift	from class TabSearchSnapshot:4: snapshot of tab search rows per load
