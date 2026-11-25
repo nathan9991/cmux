@@ -893,6 +893,9 @@ pub enum Request {
     },
     /// Answers Search Tabs rows (`crate::tab_search`); the handle's state is untouched.
     TabSearchRows(crate::tab_search::Request),
+    /// Answers `{"lines": [...]}`, an agent session's transcript text (`crate::transcript`), or
+    /// `{"lines": null}` when its transcript is not found; the handle's state is untouched.
+    TranscriptLines(crate::transcript::Session),
 }
 
 #[derive(Serialize)]
@@ -930,6 +933,9 @@ impl Nav {
             Request::TabSearchRows(request) => {
                 serde_json::to_vec(&crate::tab_search::answer(&request))
             }
+            Request::TranscriptLines(session) => serde_json::to_vec(
+                &serde_json::json!({ "lines": crate::transcript::lines(&session) }),
+            ),
         };
         bytes.map_err(|error| error.to_string())
     }

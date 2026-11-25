@@ -25,6 +25,7 @@ mod shortcut;
 pub mod tab_search;
 mod text;
 mod tier;
+pub mod transcript;
 
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
