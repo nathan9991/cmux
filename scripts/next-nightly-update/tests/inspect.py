@@ -72,7 +72,12 @@ def tree(root, ignore_logs=False, content_only=False):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "--expect-next-patch":
+    if sys.argv[1] == "--expect-pristine":
+        before, after = map(Path, sys.argv[2:])
+        assert tree(before / "Contents", content_only=True) == tree(after / "Contents", content_only=True), "Contents differs from pristine DMG"
+        assert tree(before, content_only=True) == tree(after, content_only=True), "Bundle differs from pristine DMG"
+        print("Verified pristine bundle: zero differences")
+    elif sys.argv[1] == "--expect-next-patch":
         before, after, icns = map(Path, sys.argv[2:])
         left = {entry[0]: entry[1:] for entry in tree(before, content_only=True)}
         right = {entry[0]: entry[1:] for entry in tree(after, content_only=True)}

@@ -34,16 +34,11 @@ refresh_dock() {
         /usr/bin/killall Dock
     fi
 }
-[ -d "$APP" ] && [ -f "$ICNS" ] || exit 0
+if [ "$CHECK" = 0 ] && { [ ! -d "$APP" ] || [ ! -f "$ICNS" ]; }; then exit 0; fi
 STAMP=$ICON_DIR/.last-check
-if [ "$CHECK" = 0 ] && [ "$FORCE" = 0 ] && [ "$REFRESH_DOCK" = 0 ] && [ -f "$STAMP" ] && [ -n "$(find "$STAMP" -mmin -60 -print 2>/dev/null)" ]; then exit 0; fi
 icon_log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$ICON_DIR/reapply.log"; }
-if [ "$(sha256 "$ICNS")" != "$CMUX_SPIKE_ICNS_SHA256" ]; then
-    if [ "$CHECK" = 0 ]; then touch "$STAMP"; icon_log 'FAILED: icns sha256 mismatch; icon not applied'; fi
-    exit 1
-fi
 GENERATION=$(generation "$APP") || exit 1
-case "$GENERATION" in next) METHOD=catalog-patch-next ;; legacy) METHOD=catalog-patch ;; *) exit 1 ;; esac
+case "$GENERATION" in next) METHOD=catalog-patch-next ;; legacy) METHOD=catalog-patch ;; missing) METHOD=none ;; *) exit 1 ;; esac
 legacy_applied() {
     local name resources=$APP/Contents/Resources
     [ -f "$resources/Assets.car" ] || return 1
@@ -55,8 +50,23 @@ legacy_applied() {
 }
 applied() { if [ "$GENERATION" = next ]; then next_icon_applied "$APP"; else legacy_applied; fi; }
 if [ "$CHECK" = 1 ]; then
-    if applied; then echo "generation=$GENERATION method=$METHOD applied=yes"; exit 0; fi
-    echo "generation=$GENERATION method=$METHOD applied=no"; exit 1
+    LAUNCH_APPROVED=no
+    if main_process_launch_approved "$APP" 2>/dev/null; then LAUNCH_APPROVED=yes; fi
+    APPLIED=no
+    if [ -f "$ICNS" ] && [ "$(sha256 "$ICNS")" = "$CMUX_SPIKE_ICNS_SHA256" ] && applied; then APPLIED=yes; fi
+    echo "generation=$GENERATION method=$METHOD applied=$APPLIED launch_approved=$LAUNCH_APPROVED"
+    if [ "$APPLIED" = yes ]; then exit 0; else exit 1; fi
+fi
+# This gate precedes debounce and all writes except the deferral log. --force
+# and --refresh-dock cannot bypass first-launch safety, for either generation.
+if ! main_process_launch_approved "$APP" 2>/dev/null; then
+    icon_log "deferred: $APP main process not running from the current bundle (Gatekeeper first-launch safety)" 2>/dev/null || :
+    exit 0
+fi
+if [ "$FORCE" = 0 ] && [ "$REFRESH_DOCK" = 0 ] && [ -f "$STAMP" ] && [ -n "$(find "$STAMP" -mmin -60 -print 2>/dev/null)" ]; then exit 0; fi
+if [ "$(sha256 "$ICNS")" != "$CMUX_SPIKE_ICNS_SHA256" ]; then
+    touch "$STAMP"; icon_log 'FAILED: icns sha256 mismatch; icon not applied'
+    exit 1
 fi
 # Forced already-applied runs preserve timestamps too (installer idempotence).
 if applied; then
@@ -66,13 +76,33 @@ if applied; then
 fi
 # Failed attempts are debounced too; App Management can deny the bundle write.
 touch "$STAMP"
+patch_catalog() (
+    local resources=$APP/Contents/Resources temp expression
+    temp=$(mktemp "$resources/.spike-catalog.XXXXXX") || exit 1
+    trap 'rm -f "$temp"' EXIT
+    /bin/cp -p "$resources/Assets.car" "$temp" || exit 1
+    expression='s/AppIcon-Nightly/AppIcon-Xightly/g'
+    if [ "$GENERATION" = legacy ]; then
+        expression="$expression; s/AppIconDark/AppIcXnDark/g; s/AppIconLight/AppIcXnLight/g"
+    fi
+    # Perl edits a private file; only the completed catalog becomes visible.
+    /usr/bin/perl -pi -e "$expression" "$temp" || exit 1
+    /bin/mv -f "$temp" "$resources/Assets.car"
+)
+replace_icns() (
+    local destination=$APP/Contents/Resources/$1.icns temp
+    temp=$(mktemp "$APP/Contents/Resources/.spike-icon.XXXXXX") || exit 1
+    trap 'rm -f "$temp"' EXIT
+    /bin/cp -p "$ICNS" "$temp" || exit 1
+    if [ -f "$destination" ]; then chmod "$(stat -f %Lp "$destination")" "$temp" || exit 1; fi
+    /bin/mv -f "$temp" "$destination"
+)
+patch_catalog 2>/dev/null || :
 if [ "$GENERATION" = next ]; then
-    /usr/bin/perl -pi -e 's/AppIcon-Nightly/AppIcon-Xightly/g' "$APP/Contents/Resources/Assets.car" 2>/dev/null || :
-    /bin/cp "$ICNS" "$APP/Contents/Resources/AppIcon-Nightly.icns" 2>/dev/null || :
+    replace_icns AppIcon-Nightly 2>/dev/null || :
 else
-    /usr/bin/perl -pi -e 's/AppIcon-Nightly/AppIcon-Xightly/g; s/AppIconDark/AppIcXnDark/g; s/AppIconLight/AppIcXnLight/g' "$APP/Contents/Resources/Assets.car" 2>/dev/null || :
     for name in AppIcon-Nightly AppIconDark AppIconLight; do
-        /bin/cp "$ICNS" "$APP/Contents/Resources/$name.icns" 2>/dev/null || :
+        replace_icns "$name" 2>/dev/null || :
     done
 fi
 if ! applied; then

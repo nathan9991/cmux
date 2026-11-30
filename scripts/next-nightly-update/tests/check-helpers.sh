@@ -47,24 +47,28 @@ printf stock > "$WORK/pristine.app/Contents/Resources/AppIcon-Nightly.icns"
 dd if=/dev/zero of="$WORK/pristine.app/Contents/MacOS/large" bs=1048576 count=1 seek=50 2>/dev/null
 fingerprint "$WORK/pristine.app" full > "$WORK/pristine.fp"
 clone_copy "$WORK/pristine.app" "$WORK/patched.app"
-verify_stage_contents "$WORK/patched.app" "$WORK/pristine.fp" no "$WORK/current.fp"
+verify_stage_contents "$WORK/patched.app" "$WORK/pristine.fp" "$WORK/current.fp"
 printf 'AppIcon-Xightly AppIconDark AppIconLight\n' > "$WORK/patched.app/Contents/Resources/Assets.car"
 printf test-icon > "$WORK/patched.app/Contents/Resources/AppIcon-Nightly.icns"
 # Only this fixture uses an arbitrary icon; the shipped tool pins its real hash.
 CMUX_SPIKE_ICNS_SHA256=$(sha256 "$WORK/patched.app/Contents/Resources/AppIcon-Nightly.icns")
-verify_stage_contents "$WORK/patched.app" "$WORK/pristine.fp" yes "$WORK/current.fp"
+if verify_stage_contents "$WORK/patched.app" "$WORK/pristine.fp" "$WORK/current.fp"; then
+    echo 'FAIL icon-patched stage accepted before first launch'; exit 1
+fi
+cp -p "$WORK/pristine.app/Contents/Resources/Assets.car" "$WORK/patched.app/Contents/Resources/Assets.car"
+cp -p "$WORK/pristine.app/Contents/Resources/AppIcon-Nightly.icns" "$WORK/patched.app/Contents/Resources/AppIcon-Nightly.icns"
 printf X | dd of="$WORK/patched.app/Contents/MacOS/large" bs=1 conv=notrunc 2>/dev/null
-if verify_stage_contents "$WORK/patched.app" "$WORK/pristine.fp" yes "$WORK/current.fp"; then
+if verify_stage_contents "$WORK/patched.app" "$WORK/pristine.fp" "$WORK/current.fp"; then
     echo 'FAIL same-size large-file corruption accepted'; exit 1
 fi
 cp -p "$WORK/pristine.app/Contents/MacOS/large" "$WORK/patched.app/Contents/MacOS/large"
 ln -s missing "$WORK/patched.app/extra-root-entry"
-if verify_stage_contents "$WORK/patched.app" "$WORK/pristine.fp" yes "$WORK/current.fp"; then
+if verify_stage_contents "$WORK/patched.app" "$WORK/pristine.fp" "$WORK/current.fp"; then
     echo 'FAIL extra bundle-root entry accepted'; exit 1
 fi
 rm "$WORK/patched.app/extra-root-entry"
-verify_stage_contents "$WORK/patched.app" "$WORK/pristine.fp" yes "$WORK/current.fp"
-echo 'PASS exact two-file patch; extra entries and large-file corruption rejected'
+verify_stage_contents "$WORK/patched.app" "$WORK/pristine.fp" "$WORK/current.fp"
+echo 'PASS pristine stage only; icon patches, extra entries and large-file corruption rejected'
 
 mkdir -p "$APP/Contents/Frameworks/CmuxNextApp.framework"
 /usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string $CMUX_BUNDLE_ID" "$APP/Contents/Info.plist" >/dev/null

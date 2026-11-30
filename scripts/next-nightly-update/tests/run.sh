@@ -140,6 +140,58 @@ PY
 install() { /bin/bash "$PACKAGE_DIR/install-next.sh" --dmg "$CMUX_TEST_DMG" "$@"; }
 rollback() { /bin/bash "$PACKAGE_DIR/rollback-next.sh" "$@"; }
 reapply() { /bin/bash "$PACKAGE_DIR/reapply-icon.sh" "$@"; }
+assert_icon_state() {
+    local expected_applied=$1 expected_launch=$2 result=1
+    if [ "$expected_applied" = yes ]; then result=0; fi
+    expect "$result" reapply --check
+    assert grep -Fq "applied=$expected_applied launch_approved=$expected_launch" "$CASE_DIR/command.out"
+}
+assert_deferred() {
+    local lines=0
+    if [ -f "$ICON_DIR/reapply.log" ]; then lines=$(wc -l < "$ICON_DIR/reapply.log"); fi
+    inspect "$APP" > "$CASE_DIR/deferred.app.before"
+    inspect "$ICON_DIR/.last-check" > "$CASE_DIR/deferred.stamp.before"
+    expect 0 reapply "$@"
+    assert test ! -s "$CASE_DIR/command.out"
+    inspect "$APP" > "$CASE_DIR/deferred.app.after"
+    inspect "$ICON_DIR/.last-check" > "$CASE_DIR/deferred.stamp.after"
+    cmp "$CASE_DIR/deferred.app.before" "$CASE_DIR/deferred.app.after"
+    cmp "$CASE_DIR/deferred.stamp.before" "$CASE_DIR/deferred.stamp.after"
+    assert test "$(wc -l < "$ICON_DIR/reapply.log")" -eq "$((lines + 1))"
+    tail -1 "$ICON_DIR/reapply.log" | grep -Fq "deferred: $APP main process not running from the current bundle (Gatekeeper first-launch safety)"
+}
+assert_patched_signature() {
+    local receipt=$CASE_DIR/patched-signature.env
+    record_signature "$APP" patched_ > "$receipt"
+    assert test "$(field "$receipt" patched_strict_codesign_status)" != 0
+    assert test "$(field "$receipt" patched_codesign_status)" != 0
+    assert grep -Eiq 'patched_strict_codesign_text=.*(sealed resource|modified|invalid)' "$receipt"
+    assert grep -Eiq 'patched_codesign_text=.*(sealed resource|modified|invalid)' "$receipt"
+    if ! field "$receipt" patched_spctl_text | grep -qi 'assessments disabled'; then
+        assert test "$(field "$receipt" patched_spctl_status)" != 0
+    fi
+}
+assert_pristine_install() {
+    local receipt=$STATE/staged/$CMUX_NEXT_BUILD/staged.ok
+    fingerprint "$APP" full > "$CASE_DIR/installed.fp"
+    cmp "$STATE/staged/$CMUX_NEXT_BUILD/pristine.fingerprint" "$CASE_DIR/installed.fp"
+    /usr/bin/codesign --verify --deep --strict "$APP"
+    assert test "$(field "$receipt" receipt_format)" = 3
+    assert test "$(field "$receipt" pristine_verified)" = yes
+    assert test "$(field "$receipt" pristine_strict_codesign_status)" = 0
+    assert test "$(field "$receipt" pristine_codesign_status)" = 0
+    assert test "$(field "$receipt" pristine_team_identifier)" = "$CMUX_TEAM_ID"
+    assert test "$(field "$receipt" icon_method)" = stock
+    assert test "$(field "$receipt" icon_applied)" = no
+    assert test -z "$(field "$receipt" changed_files)"
+    if grep -q '^after_icon_' "$receipt"; then echo 'Unexpected after-icon receipt fields'; return 1; fi
+    if ! field "$receipt" pristine_spctl_text | grep -qi 'assessments disabled'; then
+        assert test "$(field "$receipt" pristine_spctl_status)" = 0
+        assert grep -q 'pristine_spctl_text=.*accepted' "$receipt"
+        assert grep -q 'pristine_spctl_text=.*Notarized Developer ID' "$receipt"
+    fi
+    assert_icon_state no no
+}
 load_state() {
     SNAP=$(field "$STATE/state.env" snapshot_dir)
     BACK=$(field "$STATE/state.env" backup_app)
@@ -228,16 +280,17 @@ T4() {
 }
 T5() {
     pristine_next
-    # A cached --no-icon stage must gain the icon on an ordinary install.
+    # --no-icon is a no-op; an ordinary install must reuse this pristine stage.
     expect 0 install --stage-only --no-icon
     expect 1 reapply --app "$STATE/staged/$CMUX_NEXT_BUILD/$CMUX_APP_NAME" --check
     expect 0 install
+    assert grep -Fq "Icon: the Spike icon is applied after cmux NIGHTLY's first launch" "$CASE_DIR/command.out"
     load_state
     assert test "$(plist "$APP" CFBundleShortVersionString)" = "$CMUX_NEXT_VERSION"
-    # Compare the entire bundle, so extra root files also fail this assertion.
-    inspect --expect-next-patch "$CASE_DIR/pristine.app" "$APP" "$ICNS"
-    expect 0 reapply --check
-    assert grep -q 'generation=next method=catalog-patch-next applied=yes' "$CASE_DIR/command.out"
+    # Independently compare every Contents byte, and reject any bundle-root additions.
+    inspect --expect-pristine "$CASE_DIR/pristine.app" "$APP"
+    assert_pristine_install
+    assert test ! -e "$ICON_DIR/.last-check"
     inspect "$BACK" > "$CASE_DIR/backup"; cmp "$CASE_DIR/app.before" "$CASE_DIR/backup"
     assert_profile_snapshot
     assert_inventory_snapshot
@@ -246,19 +299,13 @@ T5() {
     cmp "$CASE_DIR/profile-before/.bashrc" "$HOME/.bashrc"
     assert test -z "$(running_pids)"
     # Execute the installed hook from another cwd to prove it is self-contained.
-    (cd "$CASE_DIR"; expect 0 /bin/bash "$ICON_DIR/reapply.sh" --check)
-    local receipt=$STATE/staged/$CMUX_NEXT_BUILD/staged.ok
-    assert test "$(field "$receipt" pristine_verified)" = yes
-    assert test "$(field "$receipt" before_icon_strict_codesign_status)" = 0
-    assert test "$(field "$receipt" before_icon_codesign_status)" = 0
-    assert test "$(field "$receipt" icon_method)" = catalog-patch-next
-    assert test "$(field "$receipt" after_icon_strict_codesign_status)" != 0
-    assert test "$(field "$receipt" after_icon_codesign_status)" != 0
-    assert grep -Eiq 'after_icon_strict_codesign_text=.*(sealed resource|modified|invalid)' "$receipt"
-    assert grep -Eiq 'after_icon_codesign_text=.*(sealed resource|modified|invalid)' "$receipt"
-    if ! field "$receipt" after_icon_spctl_text | grep -qi 'assessments disabled'; then
-        assert test "$(field "$receipt" after_icon_spctl_status)" != 0
-    fi
+    (cd "$CASE_DIR"; expect 1 /bin/bash "$ICON_DIR/reapply.sh" --check)
+    assert grep -Fq 'applied=no launch_approved=no' "$CASE_DIR/command.out"
+    start_dummy "$APP/Contents/MacOS/cmux"
+    (cd "$CASE_DIR"; expect 0 /bin/bash "$ICON_DIR/reapply.sh" --force)
+    assert_icon_state yes yes
+    inspect --expect-next-patch "$CASE_DIR/pristine.app" "$APP" "$ICNS"
+    stop_dummy
 }
 T6() {
     expect 0 install
@@ -267,9 +314,20 @@ T6() {
     assert grep -q 'already on cmux NEXT NIGHTLY' "$CASE_DIR/command.out"
     inspect "$SB" --ignore-logs > "$CASE_DIR/after"
     cmp "$CASE_DIR/before" "$CASE_DIR/after"
+    assert_pristine_install
+    # The already-installed path still calls reapply, even with the no-op alias.
+    start_dummy "$APP/Contents/MacOS/cmux"
+    expect 0 install --no-icon
+    assert_icon_state yes yes
+    inspect "$SB" --ignore-logs > "$CASE_DIR/before"
+    expect 0 install
+    inspect "$SB" --ignore-logs > "$CASE_DIR/after"
+    cmp "$CASE_DIR/before" "$CASE_DIR/after"
+    stop_dummy
 }
 T7() {
     expect 0 install
+    assert_pristine_install
     load_state
     assert_profile_snapshot
     assert_inventory_snapshot
@@ -362,44 +420,109 @@ T8() {
     assert test -f "$FIRST_SNAP/snapshot.ok"
     assert test -f "$SNAP/snapshot.ok"
     assert test "$(generation "$APP")" = next
+    assert_pristine_install
 }
 T9() {
     pristine_next
     mv "$APP" "$CASE_DIR/old.app"
     clone_app "$CASE_DIR/pristine.app" "$APP"
-    expect 1 reapply --check
+    assert_icon_state no no
+    assert_deferred
+    assert_deferred --force
+    assert test ! -e "$ICON_DIR/.last-check"
+    # An existing stamp must stay byte-for-byte and timestamp-identical too.
+    printf 'existing stamp\n' > "$ICON_DIR/.last-check"
+    touch -t 202001020304 "$ICON_DIR/.last-check"
+    assert_deferred --force
+    start_dummy "$APP/Contents/Resources/bin/cmux-tui"
+    assert_icon_state no no
+    assert_deferred --force
+    stop_dummy
+    start_dummy "$APP/Contents/MacOS/cmux-helper"
+    assert_icon_state no no
+    assert_deferred --force
+    stop_dummy
+
+    start_dummy "$APP/Contents/MacOS/cmux"
+    assert_icon_state no yes
     expect 0 reapply --force
-    expect 0 reapply --check
-    assert grep -q 'generation=next method=catalog-patch-next applied=yes' "$CASE_DIR/command.out"
+    assert_icon_state yes yes
     inspect --expect-next-patch "$CASE_DIR/pristine.app" "$APP" "$ICNS"
+    assert_patched_signature
     inspect "$SB" > "$CASE_DIR/before"
     expect 0 reapply
     expect 0 reapply --force
     inspect "$SB" > "$CASE_DIR/after"; cmp "$CASE_DIR/before" "$CASE_DIR/after"
+    # The independent oracle also rejects temporary resource leftovers.
+    local old_process_time
+    old_process_time=$(date +%s)
+    sleep 2 # ps lstart and executable ctime have one-second resolution.
     mv "$APP" "$CASE_DIR/icon-patched.app"; clone_app "$CASE_DIR/pristine.app" "$APP"
-    expect 1 reapply --check
+    assert test "$(stat -f %c "$APP/Contents/MacOS/cmux")" -gt "$old_process_time"
+    assert_icon_state no no
+    assert_deferred
+    assert_deferred --force
+    stop_dummy
+    start_dummy "$APP/Contents/MacOS/cmux"
+    assert_icon_state no yes
+    # The preserved fresh stamp still debounces the new process's ordinary hook.
     expect 0 reapply
-    expect 1 reapply --check
+    assert_icon_state no yes
+    # Holding old resource descriptors tests replacement instead of truncation.
+    exec 8< "$APP/Contents/Resources/Assets.car"
+    exec 9< "$APP/Contents/Resources/AppIcon-Nightly.icns"
     expect 0 reapply --force
-    expect 0 reapply --check
+    cmp "$CASE_DIR/pristine.app/Contents/Resources/Assets.car" /dev/fd/8
+    cmp "$CASE_DIR/pristine.app/Contents/Resources/AppIcon-Nightly.icns" /dev/fd/9
+    exec 8<&- 9<&-
+    assert_icon_state yes yes
     inspect --expect-next-patch "$CASE_DIR/pristine.app" "$APP" "$ICNS"
+    stop_dummy
+    # --check reports applied independently of current launch approval.
+    assert_icon_state yes no
     mv "$ICNS" "$CASE_DIR/icon.icns"
     expect 0 reapply --force
     assert test ! -s "$CASE_DIR/command.out"
+    expect 1 reapply --check
     mv "$APP" "$CASE_DIR/second-patched.app"; clone_app "$CASE_DIR/pristine.app" "$APP"
     echo wrong > "$ICNS"
+    start_dummy "$APP/Contents/MacOS/cmux"
     inspect "$APP" > "$CASE_DIR/before"
     expect 1 reapply --force
     inspect "$APP" > "$CASE_DIR/after"; cmp "$CASE_DIR/before" "$CASE_DIR/after"
+    stop_dummy
 }
 T10() {
-    expect 1 reapply --check
+    assert_icon_state no no
+    assert_deferred
+    assert_deferred --force
+    assert test ! -e "$ICON_DIR/.last-check"
+    start_dummy "$APP/Contents/MacOS/cmux"
+    assert_icon_state no yes
     expect 0 reapply --force
-    expect 0 reapply --check
+    assert_icon_state yes yes
     assert grep -q 'generation=legacy method=catalog-patch applied=yes' "$CASE_DIR/command.out"
     inspect "$SB" > "$CASE_DIR/before"
     expect 0 reapply --force
     inspect "$SB" > "$CASE_DIR/after"; cmp "$CASE_DIR/before" "$CASE_DIR/after"
+    local old_process_time
+    old_process_time=$(date +%s)
+    sleep 2
+    mv "$APP" "$CASE_DIR/patched-legacy.app"
+    clone_app "$CMUX_TEST_OLD_APP" "$APP"
+    assert test "$(stat -f %c "$APP/Contents/MacOS/cmux")" -gt "$old_process_time"
+    assert_icon_state no no
+    assert_deferred --force
+    stop_dummy
+    start_dummy "$APP/Contents/MacOS/cmux"
+    exec 6< "$APP/Contents/Resources/Assets.car"
+    exec 7< "$APP/Contents/Resources/AppIcon-Nightly.icns"
+    expect 0 reapply --force
+    cmp "$CMUX_TEST_OLD_APP/Contents/Resources/Assets.car" /dev/fd/6
+    cmp "$CMUX_TEST_OLD_APP/Contents/Resources/AppIcon-Nightly.icns" /dev/fd/7
+    exec 6<&- 7<&-
+    assert_icon_state yes yes
+    stop_dummy
 }
 T11() {
     export CMUX_UPD_TEST_FAIL_AFTER_BACKUP=1
@@ -408,16 +531,28 @@ T11() {
     inspect "$HOME" > "$CASE_DIR/home.after"
     cmp "$CASE_DIR/home.before" "$CASE_DIR/home.after"
     unset CMUX_UPD_TEST_FAIL_AFTER_BACKUP
-    # A cached patch must not conceal unrelated staged bundle changes.
+    # A cached pristine stage must reject every changed resource.
     local extra=$STATE/staged/$CMUX_NEXT_BUILD/$CMUX_APP_NAME/Contents/unexpected-resource
     printf unexpected > "$extra"
     expect 4 install
     assert_old
     assert grep -q 'Cached staged app differs' "$CASE_DIR/command.out"
     rm "$extra"
+    # Even exactly the former two-resource exception is forbidden in a cache.
+    local resources=$STATE/staged/$CMUX_NEXT_BUILD/$CMUX_APP_NAME/Contents/Resources
+    cp -p "$resources/Assets.car" "$CASE_DIR/stock.car"
+    cp -p "$resources/AppIcon-Nightly.icns" "$CASE_DIR/stock.icns"
+    /usr/bin/perl -pi -e 's/AppIcon-Nightly/AppIcon-Xightly/g' "$resources/Assets.car"
+    cp "$ICNS" "$resources/AppIcon-Nightly.icns"
+    expect 4 install
+    assert_old
+    assert grep -q 'Cached staged app differs' "$CASE_DIR/command.out"
+    cp -p "$CASE_DIR/stock.car" "$resources/Assets.car"
+    cp -p "$CASE_DIR/stock.icns" "$resources/AppIcon-Nightly.icns"
     expect 0 install
     assert grep -q 'Reusing verified staged app' "$CASE_DIR/command.out"
     assert test "$(generation "$APP")" = next
+    assert_pristine_install
 }
 T12() {
     mkdir "$STATE/.lock"; echo "$$" > "$STATE/.lock/pid"
@@ -443,6 +578,7 @@ T14() {
     chmod u+w "$APPS_DIR"
     expect 0 install
     assert grep -q 'Reusing verified staged app' "$CASE_DIR/command.out"
+    assert_pristine_install
 }
 
 T15() {
@@ -475,6 +611,9 @@ T16() {
     done
     assert test -f "$CASE_DIR/mention.ready"
     assert test -z "$(running_pids)"
+    assert_icon_state no no
+    assert_deferred --force
+    rm "$ICON_DIR/reapply.log"
     stop_dummy
     start_dummy "$APP/Contents/Resources/bin/cmux-tui"
     expect 75 install

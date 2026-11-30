@@ -136,6 +136,32 @@ running_pids() {
         { pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "");
           if (pid != self && (index($0,app_prefix)==1 || index($0,host_prefix)==1)) print pid }'
 }
+main_process_launch_approved() {
+    # Helpers can survive a Sparkle swap. Only the exact main executable counts,
+    # and its process must have started after this on-disk executable was placed.
+    local executable=$1/Contents/MacOS/cmux identity ctime listing pids pid started epoch
+    identity=$(/usr/bin/stat -f '%d:%i:%c' "$executable") || return 1
+    ctime=${identity##*:}
+    case "$ctime" in ''|*[!0-9]*) return 1 ;; esac
+    listing=$(/bin/ps -axww -o pid=,command=) || return 1
+    pids=$(printf '%s\n' "$listing" | /usr/bin/awk -v executable="$executable" -v self="$$" '
+        { pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "");
+          if (pid != self && ($0 == executable || index($0,executable " ")==1)) print pid }') || return 1
+    while IFS= read -r pid; do
+        case "$pid" in ''|*[!0-9]*) continue ;; esac
+        started=$(LC_ALL=C /bin/ps -o lstart= -p "$pid") || continue
+        # ps pads single-digit days and may pad the entire field. Normalize both.
+        started=$(printf '%s\n' "$started" | /usr/bin/awk 'NF==5 {printf "%s %s %2d %s %s\n",$1,$2,$3,$4,$5}') || continue
+        [ -n "$started" ] || continue
+        epoch=$(LC_ALL=C /bin/date -j -f '%a %b %e %T %Y' "$started" '+%s' 2>/dev/null) || continue
+        case "$epoch" in ''|*[!0-9]*) continue ;; esac
+        if [ "$epoch" -ge "$ctime" ] && kill -0 "$pid" 2>/dev/null &&
+            [ "$(/usr/bin/stat -f '%d:%i:%c' "$executable")" = "$identity" ]; then
+            return 0
+        fi
+    done <<< "$pids"
+    return 1
+}
 block_running() {
     log "$1"
     log "cmux NIGHTLY is running (pids $(printf '%s' "$2" | tr '\n' ' ')). Nothing was changed in the app or profile."
@@ -200,17 +226,10 @@ next_icon_applied() {
     [ "$(sha256 "$resources/AppIcon-Nightly.icns")" = "$CMUX_SPIKE_ICNS_SHA256" ]
 }
 verify_stage_contents() {
-    local target=$1 baseline=$2 icon_applied=$3 current=$4 differences expected
+    local target=$1 baseline=$2 current=$3 differences
     fingerprint "$target" full > "$current" || return 1
     differences=$(fingerprint_diff "$baseline" "$current") || return 1
-    case "$icon_applied" in
-        yes)
-            expected=$(printf '%s\n' Contents/Resources/AppIcon-Nightly.icns Contents/Resources/Assets.car)
-            [ "$differences" = "$expected" ] && next_icon_applied "$target"
-            ;;
-        no) [ -z "$differences" ] ;;
-        *) return 1 ;;
-    esac
+    [ -z "$differences" ]
 }
 plist_xml() { /usr/bin/plutil -convert xml1 -o - "$1"; }
 path_bytes() {
@@ -351,6 +370,8 @@ record_signature() {
     kv "${prefix}strict_codesign_status" "$result"; kv "${prefix}strict_codesign_text" "$(printf '%s' "$text" | tr '\r\n' '||')"
     result=0; text=$(/usr/bin/codesign --verify --deep --verbose=4 "$target" 2>&1) || result=$?
     kv "${prefix}codesign_status" "$result"; kv "${prefix}codesign_text" "$(printf '%s' "$text" | tr '\r\n' '||')"
+    text=$(/usr/bin/codesign -dv --verbose=4 "$target" 2>&1) || text=
+    kv "${prefix}team_identifier" "$(printf '%s\n' "$text" | sed -n 's/^TeamIdentifier=//p')"
     result=0; text=$(/usr/sbin/spctl -a -t exec -vv "$target" 2>&1) || result=$?
     kv "${prefix}spctl_status" "$result"; kv "${prefix}spctl_text" "$(printf '%s' "$text" | tr '\r\n' '||')"
 }

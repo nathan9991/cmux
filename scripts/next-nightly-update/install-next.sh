@@ -4,8 +4,11 @@ set -o pipefail
 UPD_PACKAGE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=lib/common.sh
 . "$UPD_PACKAGE_DIR/lib/common.sh"
-DMG=; DRY_RUN=0; STAGE_ONLY=0; STATUS=0; NO_ICON=0
-usage() { echo 'Usage: install-next.sh [--dmg PATH] [--dry-run] [--stage-only] [--status] [--no-icon] [-h]'; }
+DMG=; DRY_RUN=0; STAGE_ONLY=0; STATUS=0
+usage() {
+    echo 'Usage: install-next.sh [--dmg PATH] [--dry-run] [--stage-only] [--status] [--no-icon] [-h]'
+    echo '--no-icon is a compatibility no-op; installation always keeps the app pristine.'
+}
 RERUN=$(printf '%q ' /bin/bash "$UPD_PACKAGE_DIR/install-next.sh" "$@")
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -13,7 +16,7 @@ while [ "$#" -gt 0 ]; do
         --dry-run) DRY_RUN=1; shift ;;
         --stage-only) STAGE_ONLY=1; shift ;;
         --status) STATUS=1; shift ;;
-        --no-icon) NO_ICON=1; shift ;;
+        --no-icon) shift ;; # Compatibility no-op: every install is pristine.
         -h|--help) usage; exit 0 ;;
         *) usage; exit 2 ;;
     esac
@@ -22,9 +25,9 @@ validate_paths
 detect_app
 if [ "$DRY_RUN" = 1 ]; then
     log "PLAN: generation=$GENERATION version=$VERSION app=$APP"
-    log "Verify artifact ${DMG:-$STATE/downloads/$CMUX_NEXT_DMG_NAME} (sha256 $CMUX_NEXT_DMG_SHA256), require 3 GB free; stage and verify $CMUX_NEXT_VERSION."
+    log "Verify artifact ${DMG:-$STATE/downloads/$CMUX_NEXT_DMG_NAME} (sha256 $CMUX_NEXT_DMG_SHA256), require 3 GB free; stage and verify pristine $CMUX_NEXT_VERSION."
     log 'Check running processes, snapshot app data and hook, upgrade the hook, rename the old app to backups, swap the staged app, record rollback state.'
-    log "stage_only=$STAGE_ONLY no_icon=$NO_ICON; no writes, lock, download, mount, or log in dry-run."
+    log "stage_only=$STAGE_ONLY; icon deferred until first launch; no writes, lock, download, mount, or log in dry-run."
     report_roots
     log "Hook: $(find_hook); icon directory: $ICON_DIR"
     log "Extra rollback sources: $(extra_backups)"
@@ -48,9 +51,7 @@ detect_app
 log "Detected generation=$GENERATION version=$VERSION"
 if [ "$GENERATION" = next ] && [ "$BUILD" -ge "$CMUX_NEXT_BUILD" ]; then
     log "already on cmux NEXT NIGHTLY $VERSION"
-    if [ "$NO_ICON" = 0 ]; then
-        /bin/bash "$UPD_PACKAGE_DIR/reapply-icon.sh" --force || log 'WARNING: icon reapply failed; installed app left in place.'
-    fi
+    /bin/bash "$UPD_PACKAGE_DIR/reapply-icon.sh" --force || log 'WARNING: icon reapply failed; installed app left in place.'
     exit 0
 fi
 mkdir -p "$STATE/downloads" "$STATE/staged"
@@ -78,23 +79,22 @@ log "Artifact verified: $DMG"
 STAGE=$STATE/staged/$CMUX_NEXT_BUILD
 RECEIPT=$STAGE/staged.ok
 REUSE=0
-ICON_APPLIED=no
 if [ -d "$STAGE/$CMUX_APP_NAME" ] && [ -f "$RECEIPT" ] &&
-    [ "$(field "$RECEIPT" receipt_format)" = 2 ] &&
+    [ "$(field "$RECEIPT" receipt_format)" = 3 ] &&
     [ "$(field "$RECEIPT" dmg_sha256)" = "$CMUX_NEXT_DMG_SHA256" ]; then
-    # The cached app has intentionally invalid resource seals after patching.
-    # Bind its full content check to the fingerprint of the verified DMG app.
+    # Bind the cached copy to the verified DMG app, with zero permitted changes.
     [ "$(field "$RECEIPT" pristine_verified)" = yes ] &&
-        [ "$(field "$RECEIPT" before_icon_strict_codesign_status)" = 0 ] &&
+        [ "$(field "$RECEIPT" pristine_strict_codesign_status)" = 0 ] &&
         [ -f "$STAGE/pristine.fingerprint" ] && [ -f "$STAGE/pristine-signature.env" ] &&
         [ "$(sha256 "$STAGE/pristine.fingerprint")" = "$(field "$RECEIPT" pristine_fingerprint_sha256)" ] &&
         [ "$(sha256 "$STAGE/pristine-signature.env")" = "$(field "$RECEIPT" pristine_signature_sha256)" ] ||
         die 4 'Cached pristine verification record is missing or damaged.'
-    ICON_APPLIED=$(field "$RECEIPT" icon_applied)
-    verify_stage_contents "$STAGE/$CMUX_APP_NAME" "$STAGE/pristine.fingerprint" "$ICON_APPLIED" "$STAGE/current.fingerprint" ||
-        die 4 'Cached staged app differs from the pristine app beyond its recorded icon patch.'
+    verify_stage_contents "$STAGE/$CMUX_APP_NAME" "$STAGE/pristine.fingerprint" "$STAGE/current.fingerprint" ||
+        die 4 'Cached staged app differs from the pristine DMG app.'
+    if VERIFY_TEXT=$(verify_next "$STAGE/$CMUX_APP_NAME" 2>&1); then log "$VERIFY_TEXT"
+    else log "$VERIFY_TEXT"; die 4 'Cached staged app verification failed.'; fi
     REUSE=1
-    log "Reusing verified staged app: $STAGE (pristine fingerprint and permitted icon changes checked)"
+    log "Reusing verified staged app: $STAGE (pristine fingerprint and signature checked; zero differences)"
 fi
 if [ "$REUSE" = 0 ]; then
     TEMP_STAGE=$STAGE.tmp
@@ -116,44 +116,35 @@ if [ "$REUSE" = 0 ]; then
     if VERIFY_TEXT=$(verify_next "$TEMP_STAGE/$CMUX_APP_NAME" 2>&1); then log "$VERIFY_TEXT"
     else log "$VERIFY_TEXT"; die 4 'Staged app verification failed.'; fi
     fingerprint "$MOUNTPOINT/$CMUX_APP_NAME" full > "$TEMP_STAGE/pristine.fingerprint" || die 4 'Could not fingerprint pristine DMG app.'
-    verify_stage_contents "$TEMP_STAGE/$CMUX_APP_NAME" "$TEMP_STAGE/pristine.fingerprint" no "$TEMP_STAGE/current.fingerprint" ||
+    verify_stage_contents "$TEMP_STAGE/$CMUX_APP_NAME" "$TEMP_STAGE/pristine.fingerprint" "$TEMP_STAGE/current.fingerprint" ||
         die 4 'Pristine staged copy differs from the DMG app.'
-    record_signature "$TEMP_STAGE/$CMUX_APP_NAME" before_icon_ > "$TEMP_STAGE/pristine-signature.env"
-    [ "$(field "$TEMP_STAGE/pristine-signature.env" before_icon_strict_codesign_status)" = 0 ] || die 4 'Pristine staged signature changed before icon application.'
     detach_image || die 4 'Could not detach DMG.'
 else
     TEMP_STAGE=$STAGE
 fi
-if [ "$NO_ICON" = 0 ]; then
-    # This also runs for cached stock stages; never touch the live hook stamp.
-    mkdir -p "$TEMP_STAGE/icon-work"
-    ICON_SOURCE=$ICNS
-    if [ ! -f "$ICON_SOURCE" ]; then ICON_SOURCE=$UPD_PACKAGE_DIR/cmux-spike.icns; fi
-    if [ -f "$ICON_SOURCE" ]; then
-        /bin/cp -p "$ICON_SOURCE" "$TEMP_STAGE/icon-work/cmux-spike.icns"
-        CMUX_UPD_ICON_DIR="$TEMP_STAGE/icon-work" /bin/bash "$UPD_PACKAGE_DIR/reapply-icon.sh" --app "$TEMP_STAGE/$CMUX_APP_NAME" --force || die 4 'Staged icon application failed.'
-        ICON_APPLIED=yes
-    else log 'WARNING: no icon available; staging the stock icon.'; fi
-    rm -rf "$TEMP_STAGE/icon-work"
+verify_stage_contents "$TEMP_STAGE/$CMUX_APP_NAME" "$TEMP_STAGE/pristine.fingerprint" "$TEMP_STAGE/current.fingerprint" ||
+    die 4 'Staged app must match the pristine DMG app with zero differences.'
+record_signature "$TEMP_STAGE/$CMUX_APP_NAME" pristine_ > "$TEMP_STAGE/pristine-signature.env"
+[ "$(field "$TEMP_STAGE/pristine-signature.env" pristine_strict_codesign_status)" = 0 ] || die 4 'Pristine staged signature changed.'
+[ "$(field "$TEMP_STAGE/pristine-signature.env" pristine_team_identifier)" = "$CMUX_TEAM_ID" ] || die 4 'Pristine staged Team ID changed.'
+ASSESSMENT=$(field "$TEMP_STAGE/pristine-signature.env" pristine_spctl_text)
+if ! printf '%s\n' "$ASSESSMENT" | grep -qi 'assessments disabled'; then
+    if [ "$(field "$TEMP_STAGE/pristine-signature.env" pristine_spctl_status)" = 0 ] &&
+        printf '%s\n' "$ASSESSMENT" | grep -q 'accepted' &&
+        printf '%s\n' "$ASSESSMENT" | grep -q 'Notarized Developer ID'; then :
+    else die 4 'Pristine staged Gatekeeper assessment changed.'; fi
 fi
-verify_stage_contents "$TEMP_STAGE/$CMUX_APP_NAME" "$TEMP_STAGE/pristine.fingerprint" "$ICON_APPLIED" "$TEMP_STAGE/current.fingerprint" ||
-    die 4 'Staged app must match the pristine DMG app except exactly the two NEXT icon resources when patched.'
 {
-    kv receipt_format 2
+    kv receipt_format 3
     kv dmg_sha256 "$CMUX_NEXT_DMG_SHA256"; kv version "$CMUX_NEXT_VERSION"; kv build "$CMUX_NEXT_BUILD"
     kv created_at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
     kv pristine_verified yes
     kv pristine_fingerprint_sha256 "$(sha256 "$TEMP_STAGE/pristine.fingerprint")"
     kv pristine_signature_sha256 "$(sha256 "$TEMP_STAGE/pristine-signature.env")"
     cat "$TEMP_STAGE/pristine-signature.env"
-    kv icon_applied "$ICON_APPLIED"
-    if [ "$ICON_APPLIED" = yes ]; then kv icon_method catalog-patch-next; else kv icon_method stock; fi
-    kv changed_files "$(fingerprint_diff "$TEMP_STAGE/pristine.fingerprint" "$TEMP_STAGE/current.fingerprint" | tr '\n' '|')"
-    record_signature "$TEMP_STAGE/$CMUX_APP_NAME" after_icon_
+    kv icon_applied no; kv icon_method stock; kv changed_files ''
 } > "$TEMP_STAGE/staged.ok.tmp"
-if [ "$ICON_APPLIED" = yes ]; then
-    log 'NEXT icon patch verified: only Assets.car and AppIcon-Nightly.icns changed. Post-icon codesign/spctl failures are expected and recorded.'
-fi
+log 'Pristine NEXT verified: strict codesign, Team ID and Gatekeeper assessment recorded; zero bundle differences.'
 rm -f "$TEMP_STAGE/current.fingerprint"
 mv "$TEMP_STAGE/staged.ok.tmp" "$TEMP_STAGE/staged.ok"
 if [ "$REUSE" = 0 ]; then
@@ -208,6 +199,8 @@ kv completed_at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> "$STATE/records/$RUNID.env
 cp -p "$STATE/records/$RUNID.env" "$STATE/state.env.tmp"
 mv "$STATE/state.env.tmp" "$STATE/state.env"
 log "Installed cmux NEXT NIGHTLY $CMUX_NEXT_VERSION. Backup: $BACKUP. Snapshot: $SNAPSHOT"
+log "Icon: the Spike icon is applied after cmux NIGHTLY's first launch, automatically by your existing ~/.bashrc hook the next time a shell starts while cmux NIGHTLY is running, or right away with reapply-icon.sh --force while it is running."
+log 'If the Dock still shows the stock icon afterwards, reapply-icon.sh --refresh-dock (restarts the Dock) fixes it once.'
 log "Rollback: $(printf '%q ' /bin/bash "$UPD_PACKAGE_DIR/rollback-next.sh" --run-id "$RUNID")"
 log "Additional rollback sources (untouched): $(extra_backups)"
 

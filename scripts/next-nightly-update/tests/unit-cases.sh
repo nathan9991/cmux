@@ -1,5 +1,5 @@
 #!/bin/bash
-# Sourced by run.sh; these cases need no external fixtures or system services.
+# Sourced by run.sh; no external fixtures. T17 needs real process inspection.
 # shellcheck disable=SC2154
 T17() {
     # Keep the standard restart command out of all automatic entrypoints.
@@ -9,7 +9,7 @@ T17() {
     fi
     local source_package=$PACKAGE_DIR
     local PACKAGE_DIR=$CASE_DIR/package
-    mkdir -p "$PACKAGE_DIR/lib" "$APP/Contents/Resources" "$APP/Contents/Frameworks/CmuxNextApp.framework"
+    mkdir -p "$PACKAGE_DIR/lib" "$APP/Contents/Resources" "$APP/Contents/MacOS" "$APP/Contents/Frameworks/CmuxNextApp.framework"
     cp "$source_package/reapply-icon.sh" "$source_package/manifest.env" "$PACKAGE_DIR/"
     cp "$source_package/lib/common.sh" "$PACKAGE_DIR/lib/"
     printf 'test Spike icon\n' > "$ICNS"
@@ -22,6 +22,7 @@ with open(sys.argv[1], 'wb') as stream:
 PY
     printf 'AppIcon-Nightly\n' > "$APP/Contents/Resources/Assets.car"
     printf stock > "$APP/Contents/Resources/AppIcon-Nightly.icns"
+    printf 'dummy main executable fixture\n' > "$APP/Contents/MacOS/cmux"
     export CMUX_UPD_DOCK_CACHE=$CASE_DIR/fake-dock.iconcache
     export CMUX_UPD_KILLALL_DOCK_CMD=$CASE_DIR/fake-restart
     cat > "$CMUX_UPD_KILLALL_DOCK_CMD" <<'SH'
@@ -33,6 +34,14 @@ printf 'restart\n' >> "$CMUX_UPD_DOCK_CACHE.calls"
 SH
     chmod +x "$CMUX_UPD_KILLALL_DOCK_CMD"
     printf cached > "$CMUX_UPD_DOCK_CACHE"
+    assert_icon_state no no
+    assert_deferred --force
+    assert_deferred --refresh-dock
+    assert test ! -e "$ICON_DIR/.last-check"
+    assert test -f "$CMUX_UPD_DOCK_CACHE"
+    assert test ! -e "$CMUX_UPD_DOCK_CACHE.calls"
+    start_dummy "$APP/Contents/MacOS/cmux"
+    assert_icon_state no yes
     expect 0 reapply --force
     expect 0 reapply --check
     expect 0 reapply
@@ -43,10 +52,22 @@ SH
     expect 0 reapply --refresh-dock
     assert test ! -e "$CMUX_UPD_DOCK_CACHE"
     assert test "$(wc -l < "$CMUX_UPD_DOCK_CACHE.calls" | tr -d ' ')" = 1
-    # A stock update must also be applied despite the fresh stamp, then refreshed.
+    # A stock update needs a new main process before even an explicit refresh.
     printf cached > "$CMUX_UPD_DOCK_CACHE"
+    local old_process_time
+    old_process_time=$(date +%s)
+    sleep 2
+    mv "$APP" "$CASE_DIR/patched.app"
+    clone_app "$CASE_DIR/patched.app" "$APP"
     printf 'AppIcon-Nightly\n' > "$APP/Contents/Resources/Assets.car"
     printf stock > "$APP/Contents/Resources/AppIcon-Nightly.icns"
+    assert test "$(stat -f %c "$APP/Contents/MacOS/cmux")" -gt "$old_process_time"
+    assert_icon_state no no
+    assert_deferred --refresh-dock
+    assert test -f "$CMUX_UPD_DOCK_CACHE"
+    assert test "$(wc -l < "$CMUX_UPD_DOCK_CACHE.calls" | tr -d ' ')" = 1
+    stop_dummy
+    start_dummy "$APP/Contents/MacOS/cmux"
     expect 0 reapply --refresh-dock
     expect 0 reapply --check
     assert test ! -e "$CMUX_UPD_DOCK_CACHE"
@@ -64,6 +85,7 @@ SH
     expect 1 reapply --refresh-dock
     assert test -f "$CMUX_UPD_DOCK_CACHE"
     assert test "$(wc -l < "$CMUX_UPD_DOCK_CACHE.calls" | tr -d ' ')" = 2
+    stop_dummy
 }
 
 T18() {

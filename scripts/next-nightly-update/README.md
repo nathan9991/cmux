@@ -66,8 +66,10 @@ If DMG attachment reports `Resource busy`, the installer exits 4 and explains
 that the image is already attached elsewhere: detach it yourself or use a copy.
 It never detaches another mount to resolve this error.
 
-`--no-icon` skips staged and already-installed icon application. Hook upgrade
-and recovery data are still prepared during installation. If no icon exists in
+`--no-icon` is a compatibility no-op: installation always leaves the staged and
+installed bundle pristine. The already-installed NEXT path still calls the icon
+tool, which defers until the current main process is running. Hook upgrade and
+recovery data are prepared during installation. If no icon exists in
 the icon directory or package, installation warns and keeps the stock icon.
 A differing existing icon is preserved; reapply refuses to use it.
 
@@ -181,77 +183,111 @@ original package does not break it.
 
 ## Icon behavior and signatures
 
+The order is **pristine install → first launch → hook patches the icon**.
+The supplied macOS 26.1 VM evidence, with Gatekeeper enabled, showed that
+Gatekeeper scans the first launch of every not-yet-approved app even without a
+quarantine attribute. A never-launched bundle whose catalog was already patched
+was refused with “cmux NIGHTLY is damaged and can't be opened”. Launching the
+pristine bundle first, then patching it, worked. The installer therefore never
+patches a staged bundle or launches the app.
+
+After installation, launch cmux NIGHTLY normally. The existing `~/.bashrc` hook
+applies Spike the next time a shell starts while cmux NIGHTLY is running. To
+apply it immediately while the app is running, use these laptop commands:
+
 ```bash
-/bin/bash ./reapply-icon.sh --check
+cd "$HOME/Downloads/cmux-next-update"
 /bin/bash ./reapply-icon.sh --force
-/bin/bash ./reapply-icon.sh --app '/path/to/cmux NIGHTLY.app' --check
+/bin/bash ./reapply-icon.sh --check
+# Optional, if the Dock still shows the stock icon; this restarts the Dock:
+/bin/bash ./reapply-icon.sh --refresh-dock
 ```
+
+For either app generation, patching requires a process whose argv[0] is exactly
+`APP/Contents/MacOS/cmux`, followed by a space or end of line in
+`ps -axww -o pid=,command=`. Its `LC_ALL=C ps -o lstart= -p PID` start time must
+be at least the executable's `stat -f %c` ctime. Paths merely mentioned as
+arguments, similarly named executables and `Contents/Resources/bin` helpers do
+not count. Helpers can outlive a Sparkle bundle swap; an old main process also
+cannot authorize patching a replacement with a newer executable ctime. There
+is no environment override for this check.
+
+Without that proof, the tool exits 0 and appends one line to
+`ICON_DIR/reapply.log`:
+
+```text
+deferred: <app> main process not running from the current bundle (Gatekeeper first-launch safety)
+```
+
+Deferral changes neither the bundle nor the debounce stamp, even with `--force`
+or `--refresh-dock`, and never refreshes the Dock. `--check` writes nothing and
+prints `generation=… method=… applied=yes|no launch_approved=yes|no`; it exits 0
+only if the icon is applied. `launch_approved` describes the current process
+proof, not a persistent Gatekeeper approval record. A patched app that has quit
+can report `applied=yes launch_approved=no`. Use `--app '/path/to/cmux NIGHTLY.app'`
+to inspect or target another bundle; the same process requirement applies.
 
 NEXT is identified by `Contents/Frameworks/CmuxNextApp.framework` and uses
 `catalog-patch-next`. The hook performs a same-length Perl replacement of
 `AppIcon-Nightly` with `AppIcon-Xightly` in `Contents/Resources/Assets.car`, and
-copies the pinned Spike icon over `Contents/Resources/AppIcon-Nightly.icns`.
+replaces `Contents/Resources/AppIcon-Nightly.icns` with the pinned Spike icon.
 These are the only two sealed files changed. NEXT keeps the catalog names
 `AppIconDark` and `AppIconLight` and adds no loose dark/light icons. Verification
-re-reads the catalog to require no `AppIcon-Nightly` bytes, and verifies that the
-nightly icns is byte-identical to the pinned Spike icon. Other bundle files are
-left alone.
+re-reads the catalog to require no `AppIcon-Nightly` bytes and verifies the
+nightly icns hash. The catalog and each icns are prepared in temporary files
+inside `Contents/Resources`, then renamed over their destinations, so a running
+app never sees a partially written resource. Temporary files are cleaned up.
 
-**The NEXT patch invalidates the resource seal.** Both strict and non-strict
-`codesign --verify --deep` fail because those resources changed, and spctl
-rejects the patched app. Diagnostics may describe sealed, modified or invalid
-resources without naming individual files. These failures are expected, recorded, and do not fail
-installation or rollback. No signature is stripped or replaced, and no security
-setting is changed.
+**The patch invalidates the resource seal.** Both strict and non-strict
+`codesign --verify --deep` fail with diagnostics such as “a sealed resource is
+missing or invalid”, and spctl rejects the patched app. In the supplied VM
+verification, an app launched pristine kept running after patching, relaunching
+worked, and Sparkle updates over the patched host worked. NEXT's own updater
+refused its kept-build rollback copy of a patched build with “its signature is
+not this app's”. These consequences apply after the hook patches the bundle;
+the installer receipt describes the pristine app before first launch. No
+signature is stripped or replaced and no security setting is changed.
 
-Before applying the icon, the installer requires the pristine staged app to pass
+The installer requires the pristine staged app to pass
 `codesign --verify --deep --strict`, the pinned bundle identity/version/build,
 arm64, TeamIdentifier `7WLXT3NR37`, and an accepted Notarized Developer ID spctl
 assessment. If spctl explicitly reports assessments disabled, it warns and
-continues using the codesign checks. Verification always precedes patching.
+continues using the codesign checks. A format-3 receipt records
+`pristine_verified=yes`, `pristine_strict_codesign_*`, `pristine_codesign_*`,
+`pristine_team_identifier`, `pristine_spctl_*`, `icon_applied=no`,
+`icon_method=stock`, and empty `changed_files`. There are no after-icon fields.
+Diagnostics retain full stdout/stderr, with line breaks replaced by `|`.
 
-The staged receipt has `pristine_verified=yes`, `before_icon_*` and
-`after_icon_*` signature status/text fields, `icon_method`, `icon_applied`, and
-`changed_files`. Codesign records include the full verbose stdout/stderr output,
-with line breaks replaced by `|` so each value stays on one receipt line.
-A full SHA-256 fingerprint of every pristine DMG app file is
-saved beside it, including files larger than 50 MiB. After patching, the entire
-staged bundle must differ from that fingerprint in exactly
-`Contents/Resources/Assets.car` and `Contents/Resources/AppIcon-Nightly.icns`,
-or installation exits 4. A stock stage must have no differences. Cached stages
-are rechecked against the saved pristine fingerprint and recorded icon state;
-they do not need to pass codesign with the modified resource seal. Damaged cache
-records or unexpected bundle changes exit 4 before a snapshot or swap. Receipts
-from older updater versions are restaged from the verified artifact.
-`--no-icon` skips application; it does not remove an already applied cached patch.
+A full SHA-256 fingerprint of every pristine DMG app file is saved beside the
+receipt, including files larger than 50 MiB. The entire staged bundle must match
+it with **zero differences**, including both icon resources and bundle-root
+entries. Cached stages are checked against the bound fingerprint and must pass
+strict signature, identity and Gatekeeper verification again. Damaged cache
+records or any bundle changes exit 4 before a snapshot or swap. Older receipt
+formats, including stages patched by earlier updater versions, are restaged
+from the verified artifact. `--no-icon` does not change any of this behavior.
 
 Legacy keeps `catalog-patch`: same-length renames of AppIcon-Nightly,
 AppIconDark and AppIconLight in Assets.car, plus three loose Spike icns files.
-This also changes signed Contents resources. Rollback records the restored
-app's non-strict signature result without requiring it to pass.
+The same first-launch guard and atomic resource writes apply. Rollback restores
+the original old app and hook, recording the restored app's non-strict signature
+result without requiring it to pass.
 
-The hook checks the pinned icon hash and re-reads the applied icon state. It is
-silent when the app or icon is missing, debounces for 60 minutes, and does not
-change the bundle on an already-applied run. Ordinary checks refresh an expired
-stamp; forced already-applied runs preserve it. Failed attempts are debounced too.
-`--force` bypasses debounce; `--check` bypasses debounce and writes nothing.
-Sparkle replaces the app bundle during an update, so the hook must reapply the
-icon afterward. A running app can keep its old Dock icon until relaunch.
+The hook checks the pinned icon hash and re-reads the applied icon state. Normal
+invocations are silent when the app or icon is missing. Once the main-process
+proof passes, attempts are debounced for 60 minutes; `--force` bypasses that
+debounce. Ordinary already-applied checks refresh an expired stamp; forced
+already-applied runs preserve it. Failed writes or icon-hash validation are
+debounced too. Sparkle replaces the app with a pristine bundle, which must be
+launched before the hook can reapply Spike.
 
-If the Dock still shows the stock NIGHTLY icon after the first NEXT launch,
-the user can run this optional one-time step from the package directory:
-
-```bash
-/bin/bash ./reapply-icon.sh --refresh-dock
-```
-
-**This restarts the Dock.** The Dock keeps a sticky per-user icon cache that
-neither `lsregister -f` nor a Dock restart alone refreshes. After successfully
-applying and verifying the icon, or verifying that it is already applied, this
-flag removes `$(getconf DARWIN_USER_CACHE_DIR)com.apple.dock.iconcache` and
-restarts the Dock. It bypasses debounce even on an already-applied run. It cannot
-be combined with the read-only `--check` flag. Install, rollback and the default
-hook never pass `--refresh-dock`.
+The Dock keeps a sticky per-user icon cache that neither `lsregister -f` nor a
+Dock restart alone refreshes. If it still shows the stock icon after patching,
+`--refresh-dock` fixes it once by removing
+`$(getconf DARWIN_USER_CACHE_DIR)com.apple.dock.iconcache` and restarting the Dock.
+This explicit flag requires launch approval and a successfully applied/verified
+icon, bypasses debounce, and cannot be combined with `--check`. Installation,
+rollback and the default hook never request it.
 
 ## Paths and exit codes
 
@@ -283,9 +319,13 @@ live or ambiguous owners are refused. Failure to inspect processes fails closed.
 | 6 | Unexpected state, incomplete snapshot or lock conflict |
 | 75 | App/background host running; quit fully including terminal sessions and rerun |
 
-The icon tool returns 0 when applied/already applied or inputs are missing, 1
-when unapplied in check mode or application/hash validation fails, and 2 for
-usage errors. Logs are `STATE/logs/install-<runid>.log` and
+| Exit | Icon tool |
+| --- | --- |
+| 0 | Applied/already applied; deferred for first-launch safety; or missing inputs outside check mode |
+| 1 | Not applied in `--check` mode (including missing inputs), or application/hash validation failed after launch approval |
+| 2 | Usage error, including `--check --refresh-dock` |
+
+Logs are `STATE/logs/install-<runid>.log` and
 `STATE/logs/rollback-<runid>.log`; icon changes/errors use `ICON_DIR/reapply.log`.
 
 ## Tests
@@ -295,8 +335,9 @@ usage errors. Logs are `STATE/logs/install-<runid>.log` and
 /bin/bash scripts/next-nightly-update/tests/run.sh T1 T7 T9
 # Checks that need neither DMG mounts nor process listing:
 /bin/bash scripts/next-nightly-update/tests/check-helpers.sh
-/bin/bash scripts/next-nightly-update/tests/run.sh T17 T18
-/bin/bash scripts/next-nightly-update/tests/run.sh T1 T3 T10 T13
+/bin/bash scripts/next-nightly-update/tests/run.sh T18
+# No DMG mounts, but real process inspection is required:
+/bin/bash scripts/next-nightly-update/tests/run.sh T17
 ```
 
 T1–T14 cover read-only plans, interrupted/corrupt artifacts, running-app blocks,
@@ -316,10 +357,19 @@ services for mounting DMGs, Gatekeeper and process inspection. Preference
 fixtures, mutations and comparisons use plistlib directly, without defaults.
 
 T1 checks sizes and inventory policy in both read-only reports. T5 compares the
-whole installed bundle with the pristine app, requires exactly the two icon
-resource differences (including no extra bundle-root files), and checks the
-pristine strict pass and post-icon failures in the receipt. T9 checks the NEXT
-method, idempotence, debounce, stock replacement, and missing/invalid icons.
+whole installed bundle with the pristine DMG app, requires zero differences in
+Contents and at the bundle root, checks strict codesign and the pristine receipt,
+and requires `applied=no launch_approved=no`. It then starts a main-executable
+dummy and exercises the installed hook. T6 verifies both deferred and running
+already-installed paths, including the `--no-icon` alias. T9/T10 check both icon
+generations with real `exec -a APP/Contents/MacOS/cmux /bin/sleep` dummies: no
+process defers, a dummy started after placement permits patching, and a dummy
+older than a simulated Sparkle replacement defers without touching the stamp.
+T9 also excludes helpers and similarly named executables, checks debounce and
+missing/invalid icons, compares the exact two NEXT resource changes, and checks
+the expected codesign/spctl failures after patching. Open
+resource descriptors retain their old complete bytes across patching, checking
+atomic replacement rather than truncation.
 T5/T7 check that
 NEXT markers are inventoried but never snapshotted. T7 also exercises existing
 and dangling symlinks, migration of a real file and whole directory into NEXT
@@ -327,15 +377,16 @@ roots, restoration of their original types/bytes, and preservation of NEXT data
 and displaced links. It compares preferences by value and requires a second
 rollback to make no changes and print `already rolled back`. T8/T15 remove the
 current preferences before rollback to exercise restoring an absent file.
-T11/T14 reuse a patched stage after a failed swap; T11 also rejects a cached
-stage with an unrelated added resource before retrying successfully. Two additional cases run by default: T15 installs first,
+T11/T14 reuse a pristine stage after a failed swap; T11 rejects both an added
+resource and exactly the former two-resource icon exception before retrying. Two additional cases run by default: T15 installs first,
 then verifies that a terminal-host dummy blocks rollback with exit 75 and its
 pid; T16 verifies that a Resources/bin/cmux-tui dummy blocks installation with
 exit 75, while processes mentioning these paths only as arguments are ignored.
 T17 uses a synthetic NEXT bundle, a fake cache file and a recording restart
-script. It verifies explicit refresh after application and on an already-applied
-run, including bypassing debounce, no refresh without the flag or after failed
-validation, and no restart commands in the automatic entrypoints. It never
+script, with a real main-executable dummy started after bundle placement. It
+verifies deferral without that process and after bundle replacement, explicit
+refresh after application and on an already-applied run, bypassing debounce,
+no refresh without the flag or after failed validation, and no restart commands in the automatic entrypoints. It never
 touches the real Dock. T18 sources the common functions against synthetic rc
 files covering path spellings, guards, command wrappers, arguments, redirects,
 comments, candidate ordering and no match. T17/T18 need no external fixtures
@@ -353,22 +404,25 @@ for a normal installation.
 
 ## Validation on this checkout
 
-Round 4 integration verification requires the supervisor's T1–T18 run: this
-execution sandbox cannot attach DMGs or inspect processes. The supplied earlier
-logs show T5 rejecting a diagnostic without the expected filenames, T7 comparing
-saved values with an empty preferences dictionary, and T8/T15 stopping at a
-`defaults delete` error before rollback could run. Preferences now operate on
-files, and T5 checks nonzero deep signature status plus resource-failure text.
+Round 5 DMG and process-dependent verification is delegated to the supervisor's
+T1–T18 run; this execution sandbox cannot attach DMGs or inspect processes.
+The focused helper regression failed before the repair with
+`FAIL icon-patched stage accepted before first launch`, then passed with zero
+permitted stage differences. No commits were made.
 
-T17/T18 failed against the earlier implementation (unknown refresh flag and
-misparsed escaped-space path), then passed with these changes: **2 PASS, 0 FAIL,
-0 SKIP**. `/bin/bash -n` (Bash 3.2), ShellCheck and the focused helper checks
-passed. Helpers cover binary/XML normalization, preference snapshot bytes,
-metadata and absence, symlink targets, and exact allowed bundle changes including
-large-file corruption. `python3 scripts/verify-local.py` passed all 16 executed
-checks; Swift parsing was skipped because no Swift files changed.
+`/bin/bash scripts/next-nightly-update/tests/run.sh T18` passed: **1 PASS,
+0 FAIL, 0 SKIP**, including Bash 3.2 syntax, ShellCheck and focused helper checks.
+The helpers cover pristine-stage equality (rejecting icon patches, extra entries
+and same-size corruption of large files), symlinks, preference snapshots and
+exit-75 guidance. The localization audit found zero changed catalog keys and
+zero parity errors across 11 catalogs. `python3 scripts/verify-local.py` passed
+all 16 executed checks on the completed implementation; Swift parsing was
+skipped because no Swift files changed. The earlier run was discarded because
+source files changed during execution.
+
+The macOS 26.1 Gatekeeper/launch/Sparkle observations above are the supplied VM
+evidence, not live-app tests run by this editing agent.
 
 Localization review covers the English CLI messages and this README; these
-standalone shell tools have no translated catalogs. `localize-changes` found
-zero changed catalog keys and zero parity errors across 11 catalogs. No DMG,
-real Dock or preferences-service operation was performed during this round.
+standalone shell tools have no translated catalogs. No app was launched and
+no real Dock or preferences-service operation was performed during this round.
