@@ -71,7 +71,7 @@ stop_dummy() {
     DUMMY_PID=
 }
 cleanup_case() {
-    local rc=$? pid pids
+    local rc=$? pid pids directory
     trap - EXIT
     trap '' INT TERM HUP
     # Use this shell's job table, not process-name matching or reset/stale PID
@@ -80,6 +80,9 @@ cleanup_case() {
     for pid in $pids; do kill -TERM "$pid" 2>/dev/null || :; done
     # The outer supervisor bounds this wait and kills stubborn descendants.
     for pid in $pids; do wait "$pid" 2>/dev/null || :; done
+    for directory in "${UNREADABLE_DIRS[@]:-}"; do
+        [ -z "$directory" ] || chmod u+rwx "$directory" 2>/dev/null || :
+    done
     if [ -n "${NONWRITABLE_DIR:-}" ]; then chmod u+w "$NONWRITABLE_DIR" 2>/dev/null || :; fi
     if [ -n "${TEST_MOUNT:-}" ]; then /usr/bin/hdiutil detach "$TEST_MOUNT" </dev/null >/dev/null 2>&1 || :; fi
     if [ -n "${APPS_DIR:-}" ]; then chmod u+w "$APPS_DIR" 2>/dev/null || :; fi
@@ -95,10 +98,12 @@ setup_unit_case() {
     export TMPDIR=$CASE_DIR/tmp CFFIXED_USER_HOME=$HOME
     mkdir -p "$HOME" "$CMUX_UPD_APPS_DIR" "$CMUX_UPD_STATE_DIR" "$CMUX_UPD_ICON_DIR" "$TMPDIR"
     unset CMUX_UPD_TEST_FAIL_AFTER_BACKUP CMUX_UPD_DMG_URL CMUX_UPD_DOCK_CACHE CMUX_UPD_KILLALL_DOCK_CMD
+    unset CMUX_UPD_TEST_FAIL_HOOK_UPGRADE CMUX_UPD_TEST_FAIL_DISCOVERY
     unset CMUX_UPD_TEST_FAIL_AFTER_APP_RESTORE CMUX_UPD_TEST_HOLD_AFTER_SNAPSHOT CMUX_UPD_LSREGISTER
     UPD_PACKAGE_DIR=$PACKAGE_DIR
     # shellcheck source=../lib/common.sh
     . "$PACKAGE_DIR/lib/common.sh"
+    UNREADABLE_DIRS=()
     DUMMY_PID=; SERVER_PID=; TEST_MOUNT=; JOB_PID=; NONWRITABLE_DIR=
 }
 setup_case() {
@@ -702,18 +707,18 @@ if [ "${1:-}" = --case ]; then
     trap cleanup_case EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM HUP
-    case "$2" in T17|T18|T19|T28|T35|T36) setup_unit_case "$2" ;; *) setup_case "$2" ;; esac
+    case "$2" in T17|T18|T19|T28|T35|T36|T43) setup_unit_case "$2" ;; *) setup_case "$2" ;; esac
     "$2"
     exit 0
 fi
-if [ "$#" = 0 ]; then set -- T1 T2 T3 T4 T5 T6 T7 T8 T9 T10 T11 T12 T13 T14 T15 T16 T17 T18 T19 T20 T21 T22 T23 T24 T25 T26 T27 T28 T29 T30 T31 T32 T33 T34 T35 T36 T37 T38 T39 T40 T41; fi
+if [ "$#" = 0 ]; then set -- T1 T2 T3 T4 T5 T6 T7 T8 T9 T10 T11 T12 T13 T14 T15 T16 T17 T18 T19 T20 T21 T22 T23 T24 T25 T26 T27 T28 T29 T30 T31 T32 T33 T34 T35 T36 T37 T38 T39 T40 T41 T42 T43 T44 T45 T46 T47 T48 T49; fi
 CMUX_TEST_CASE_TIMEOUT=${CMUX_TEST_CASE_TIMEOUT:-900}
 case "$CMUX_TEST_CASE_TIMEOUT" in
     ''|*[!0-9]*|0*) echo 'CMUX_TEST_CASE_TIMEOUT must be a positive integer (seconds)' >&2; exit 2 ;;
 esac
 NEEDS_FIXTURES=0
 for TEST in "$@"; do
-    case "$TEST" in T17|T18|T19|T28|T35|T36) ;; T[1-9]|T1[0-6]|T2[0-79]|T3[0-47-9]|T4[01]) NEEDS_FIXTURES=1 ;; *) echo "Unknown test: $TEST"; exit 2 ;; esac
+    case "$TEST" in T17|T18|T19|T28|T35|T36|T43) ;; T[1-9]|T1[0-6]|T2[0-79]|T3[0-47-9]|T4[0124-9]) NEEDS_FIXTURES=1 ;; *) echo "Unknown test: $TEST"; exit 2 ;; esac
 done
 PARSE_FAILED=0
 while IFS= read -r SCRIPT; do /bin/bash -n "$SCRIPT" || PARSE_FAILED=1; done < <(find "$PACKAGE_DIR" -path '*/.work.*' -prune -o -name '*.sh' -type f -print)
@@ -753,7 +758,7 @@ fi
 PASS=0; FAIL=0; SKIP=0
 RESULTS=()
 for TEST in "$@"; do
-    case "$TEST" in T17|T18|T19|T28|T35|T36) ;; *)
+    case "$TEST" in T17|T18|T19|T28|T35|T36|T43) ;; *)
         if [ "$MISSING" = 1 ]; then
             RESULTS+=("$TEST SKIP: REQUIRED FIXTURES ABSENT")
             echo "${RESULTS[${#RESULTS[@]}-1]}"; SKIP=$((SKIP + 1)); continue
@@ -775,8 +780,9 @@ for TEST in "$@"; do
         /usr/bin/perl "$TEST_DIR/case-timeout.pl" 30 \
             /bin/rm -rf "${CMUX_TEST_WORK:?}/${TEST:?}" </dev/null >> "$CMUX_TEST_WORK/$TEST.log" 2>&1 || CLEANUP_RESULT=$?
     fi
-    if [ "$RESULT" = 0 ] && [ "$CLEANUP_RESULT" != 0 ]; then RESULT=$CLEANUP_RESULT; fi
+    if { [ "$RESULT" = 0 ] || [ "$RESULT" = 77 ]; } && [ "$CLEANUP_RESULT" != 0 ]; then RESULT=$CLEANUP_RESULT; fi
     if [ "$RESULT" = 0 ]; then RESULTS+=("$TEST PASS"); PASS=$((PASS + 1))
+    elif [ "$RESULT" = 77 ]; then RESULTS+=("$TEST SKIP: runtime prerequisite unavailable (see log)"); SKIP=$((SKIP + 1))
     else
         if [ "$RESULT" = 124 ]; then RESULTS+=("$TEST FAIL (timeout)")
         else RESULTS+=("$TEST FAIL (exit $RESULT)"); fi

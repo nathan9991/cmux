@@ -73,6 +73,58 @@ start_relative_process() {
     wait_for_argv "$argv0"
     assert_mapped_executable "$directory/${executable#./}"
 }
+prepare_resource_mappings() {
+    # Only the sandbox clone is changed; the vendor fixture is read-only input.
+    local resource=$APP/Contents/Resources/en.lproj/InfoPlist.strings
+    local image=$APP/Contents/PlugIns/Test.plugin/Contents/MacOS/Test
+    mkdir -p "$(dirname "$resource")" "$(dirname "$image")"
+    if [ ! -s "$resource" ]; then printf 'CFBundleDisplayName = "cmux NIGHTLY";\n' > "$resource"; fi
+    /bin/cp /bin/ls "$image"
+}
+start_resource_mapping() {
+    local resource=$APP/Contents/Resources/en.lproj/InfoPlist.strings attempt=0 executable path
+    local image=$APP/Contents/PlugIns/Test.plugin/Contents/MacOS/Test
+    assert test -s "$resource"
+    assert test -s "$image"
+    rm -f "$CASE_DIR/mmap.ready"
+    python3 -I "$TEST_DIR/mmap-resource.py" "$resource" "$image" "$CASE_DIR/mmap.ready" \
+        </dev/null > "$CASE_DIR/mmap.log" 2>&1 &
+    DUMMY_PID=$!
+    while [ ! -s "$CASE_DIR/mmap.ready" ] && [ "$attempt" -lt 100 ]; do
+        kill -0 "$DUMMY_PID" 2>/dev/null || { cat "$CASE_DIR/mmap.log"; return 1; }
+        sleep 0.1; attempt=$((attempt + 1))
+    done
+    assert test -s "$CASE_DIR/mmap.ready"
+    assert kill -0 "$DUMMY_PID"
+    if ! bounded 15 /usr/sbin/lsof -nP -w -a -p "$DUMMY_PID" -d txt -F pn > "$CASE_DIR/resource-mapping.txt"; then
+        stop_dummy
+        echo 'SKIP: T42 lsof -d txt failed; both mappings must be verified to exercise this regression' >&2
+        exit 77
+    fi
+    # Restrict records to this PID, and prove that the first n is outside both
+    # blocking roots. Later mappings must include BOTH text and Mach-O content.
+    # shellcheck disable=SC2016
+    awk -v pid="$DUMMY_PID" '/^p/ {own=(substr($0,2)==pid)} own && /^n/ {print substr($0,2)}' \
+        "$CASE_DIR/resource-mapping.txt" > "$CASE_DIR/resource-paths.txt"
+    executable=$(head -1 "$CASE_DIR/resource-paths.txt")
+    if [ -z "$executable" ]; then
+        stop_dummy
+        echo 'SKIP: T42 lsof did not report the helper executable or mappings' >&2
+        exit 77
+    fi
+    case "$executable" in "$APP/"*|"$HOME/Library/Application Support/cmux-tui/host-exe/"*)
+        echo "FAIL T42: helper executable is inside a blocking root: $executable" >&2; return 1 ;;
+    esac
+    for path in "$resource" "$image"; do
+        if ! grep -Fxq "$path" "$CASE_DIR/resource-paths.txt"; then
+            cat "$CASE_DIR/resource-mapping.txt"
+            stop_dummy
+            echo "SKIP: T42 lsof -d txt did not report required mapping $path" >&2
+            exit 77
+        fi
+        echo "Verified read-only txt mapping: pid=$DUMMY_PID executable=$executable mapping=$path"
+    done
+}
 approval_app() {
     local source=$1 name=${2:-approval}
     # Never alter the real executable in a pristine fixture or staged bundle.
@@ -165,4 +217,10 @@ guarded_lsregister() {
     # shellcheck disable=SC2016
     env CMUX_TEST_SYSTEM_LS_CALLS="$CASE_DIR/system-lsregister.calls" \
         /bin/bash -c '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister() { echo blocked >> "$CMUX_TEST_SYSTEM_LS_CALLS"; return 99; }; entrypoint=$1; shift; . "$entrypoint" "$@"' _ "$@"
+}
+
+traced_install() {
+    local trace=$1
+    shift
+    PS4='+ ' /bin/bash -x "$PACKAGE_DIR/install-next.sh" --dmg "$CMUX_TEST_DMG" "$@" 2> "$trace"
 }

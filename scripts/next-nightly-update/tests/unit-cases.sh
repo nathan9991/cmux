@@ -169,3 +169,65 @@ T19() {
     fi
     echo 'PASS arm64 Mach-O accepted; script and missing executable rejected'
 }
+
+assert_lsof_blockers() {
+    local label=$1 executable=$2 expected=$3 mapped
+    shift 3
+    # Contract: lsof_blockers APP HOST_EXE reads lsof -F pn from stdin and
+    # emits pid<TAB>executable once per blocker. The first n entry is the
+    # executable; synthetic PIDs keep this pure parser independent of ps.
+    {
+        printf 'p2000000001\nn%s\n' "$executable"
+        for mapped in "$@"; do printf 'n%s\n' "$mapped"; done
+    } > "$CASE_DIR/lsof.in"
+    : > "$CASE_DIR/lsof.expected"
+    if [ "$expected" = blocked ]; then
+        printf '2000000001\t%s\n' "$executable" > "$CASE_DIR/lsof.expected"
+    fi
+    echo "T43 classifier: $label"
+    lsof_blockers "$APP" "$T43_HOST_EXE" < "$CASE_DIR/lsof.in" > "$CASE_DIR/lsof.actual"
+    diff -u "$CASE_DIR/lsof.expected" "$CASE_DIR/lsof.actual"
+}
+
+T43() {
+    # Paths deliberately do not exist. Classification reads only the stream,
+    # never Mach-O bytes, permissions, ps, or a list of system executables.
+    local APP=$CASE_DIR/Applications\ with\ spaces/cmux\ NIGHTLY.app
+    local T43_HOST_EXE=$HOME/Library/Application\ Support/cmux-tui/host-exe
+    local image=$APP/Contents/PlugIns/Test.plugin/Contents/MacOS/Test
+    local resource=$APP/Contents/Resources/en.lproj/InfoPlist.strings executable
+    declare -F lsof_blockers >/dev/null || { echo 'FAIL T43: missing pure lsof_blockers parser' >&2; return 1; }
+    assert_lsof_blockers own-app "$APP/Contents/MacOS/cmux" blocked "$resource" "$image"
+    assert_lsof_blockers own-app-text "$resource" blocked /Users/x/tool
+    assert_lsof_blockers own-host "$T43_HOST_EXE/version with spaces/host" blocked /Users/x/tool
+    for executable in /Users/x/tool '/Users/x/my tool' \
+        /System/Library/CoreServices/NotificationCenter.app/Contents/MacOS/NotificationCenter \
+        /usr/sbin/usernoted /Systematic/tool; do
+        assert_lsof_blockers outside-text-then-image "$executable" allowed "$resource" "$image"
+        assert_lsof_blockers outside-image-then-text "$executable" allowed "$image" "$resource"
+        assert_lsof_blockers outside-host-mapping "$executable" allowed "$T43_HOST_EXE/host"
+    done
+    assert_lsof_blockers duplicate-mappings "$image" blocked "$image" "$image"
+    assert_lsof_blockers app-prefix-boundary "$APP.other/Contents/MacOS/cmux" allowed "$image"
+    assert_lsof_blockers host-prefix-boundary "$T43_HOST_EXE-other/host" allowed "$image"
+
+    # Each p record resets the first-n rule. Only the second PID is inside APP;
+    # its later outside mapping cannot undo the decision. A final p has no n.
+    printf 'p2000000001\nn/Users/x/first tool\nn%s\nn%s\np2000000002\nn%s\nn/Users/x/tool\nn%s\np2000000003\n' \
+        "$resource" "$image" "$image" "$resource" > "$CASE_DIR/lsof.in"
+    printf '2000000002\t%s\n' "$image" > "$CASE_DIR/lsof.expected"
+    lsof_blockers "$APP" "$T43_HOST_EXE" < "$CASE_DIR/lsof.in" > "$CASE_DIR/lsof.actual"
+    diff -u "$CASE_DIR/lsof.expected" "$CASE_DIR/lsof.actual"
+
+    # Empty PID records at the start, middle and EOF must not borrow another
+    # PID's executable or prevent the last real blocker from being emitted.
+    printf 'p2000000001\np2000000002\nn/Users/x/tool\nn%s\np2000000003\np2000000004\nn%s\n' \
+        "$image" "$T43_HOST_EXE/last host" > "$CASE_DIR/lsof.in"
+    printf '2000000004\t%s\n' "$T43_HOST_EXE/last host" > "$CASE_DIR/lsof.expected"
+    lsof_blockers "$APP" "$T43_HOST_EXE" < "$CASE_DIR/lsof.in" > "$CASE_DIR/lsof.actual"
+    diff -u "$CASE_DIR/lsof.expected" "$CASE_DIR/lsof.actual"
+    printf 'p2000000001\n' | lsof_blockers "$APP" "$T43_HOST_EXE" > "$CASE_DIR/lsof.actual"
+    assert test ! -s "$CASE_DIR/lsof.actual"
+    lsof_blockers "$APP" "$T43_HOST_EXE" < /dev/null > "$CASE_DIR/lsof.actual"
+    assert test ! -s "$CASE_DIR/lsof.actual"
+}

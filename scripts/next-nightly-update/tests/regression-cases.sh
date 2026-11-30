@@ -1,5 +1,5 @@
 #!/bin/bash
-# T22-T41: round 7a/8 regressions. Shipped code is deliberately unchanged.
+# T22-T49: round 7a/8/9b regressions. Shipped code is deliberately unchanged.
 # shellcheck disable=SC2154
 T22() {
     local kind executable directory argv0
@@ -536,4 +536,278 @@ PY
     inspect "$APP" > "$CASE_DIR/restored"
     cmp "$CASE_DIR/source.before" "$CASE_DIR/source.after"
     cmp "$CASE_DIR/source.before" "$CASE_DIR/restored"
+}
+
+T42() {
+    prepare_resource_mappings
+    # Include the two mapping fixtures in the old-app restoration oracle.
+    inspect "$APP" > "$CASE_DIR/app.before"
+    start_resource_mapping
+    expect 0 install --stage-only
+    assert kill -0 "$DUMMY_PID"
+    assert test -f "$STATE/staged/$CMUX_NEXT_BUILD/staged.ok"
+    assert test ! -d "$STATE/snapshots"
+    assert_old
+    inspect "$HOME" > "$CASE_DIR/home.after-stage"
+    cmp "$CASE_DIR/home.before" "$CASE_DIR/home.after-stage"
+
+    expect 0 install
+    assert kill -0 "$DUMMY_PID"
+    assert_pristine_install
+    load_state
+    assert_profile_snapshot
+    assert_inventory_snapshot
+    stop_dummy
+
+    # The first mapping moved with the backup. Map the newly installed app
+    # before rollback so that the rollback gate sees the same real condition.
+    prepare_resource_mappings
+    start_resource_mapping
+    expect 0 rollback
+    assert kill -0 "$DUMMY_PID"
+    assert_old
+    assert_restored_profile
+    stop_dummy
+}
+
+T44() {
+    local directory=$HOME/Library/Application\ Support/cmux-tui/host-exe/message-test
+    local name pid
+    local blockers=()
+    # Relative argv[0] forces the mapping path. Two distinct executables prove
+    # the diagnostic identifies every blocker, including paths with spaces.
+    for name in blocker-one blocker-two; do
+        prepare_sleep "$directory/$name"
+        start_relative_process "$directory" "$name" "./$name"
+        blockers+=("$DUMMY_PID" "$directory/$name")
+    done
+    expect 75 install
+    assert test -f "$STATE/staged/$CMUX_NEXT_BUILD/staged.ok"
+    assert test ! -d "$STATE/snapshots"
+    assert_old
+    python3 -I - "$CASE_DIR/command.out" "${blockers[@]}" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+lines = Path(sys.argv[1]).read_text().splitlines()
+for pid, executable in zip(sys.argv[2::2], sys.argv[3::2]):
+    assert any(re.search(r"(?<![0-9])" + re.escape(pid) + r"(?![0-9])", line)
+               and executable in line for line in lines), \
+        f"Exit-75 diagnostic must name pid {pid} and executable {executable} on the same line"
+PY
+    for pid in "${blockers[@]}"; do
+        case "$pid" in *[!0-9]*) continue ;; esac
+        assert kill -0 "$pid"
+        DUMMY_PID=$pid
+        stop_dummy
+    done
+}
+
+T45() {
+    local file=$HOME/.config/cmux/large-data id mtime_result=0
+    # Use an old, integral mtime so an in-place write differs even on filesystems
+    # and fingerprints with one-second precision. No old mtime is restored.
+    python3 -I - "$file" <<'PY'
+import os, sys
+with open(sys.argv[1], 'wb') as stream:
+    for _ in range(51):
+        stream.write(b'A' * 1024 * 1024)
+os.utime(sys.argv[1], (946684800, 946684800))
+PY
+    fingerprint "$file" > "$CASE_DIR/mtime.before"
+    touch -t 200001020000 "$file"
+    fingerprint "$file" > "$CASE_DIR/mtime.after"
+    python3 -I - "$file" <<'PY'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+assert path.stat().st_size == 51 * 1024 * 1024
+assert path.read_bytes() == b'A' * (51 * 1024 * 1024), 'mtime-only fixture changed bytes'
+assert path.stat().st_mtime != 946684800
+PY
+    if cmp -s "$CASE_DIR/mtime.before" "$CASE_DIR/mtime.after"; then
+        echo 'FAIL T45 unit: changing only a large file mtime did not change its fingerprint' >&2
+        mtime_result=1
+    fi
+    cp -p "$file" "$CASE_DIR/large.expected"
+    expect 0 install
+    load_state
+    # shellcheck disable=SC2016
+    id=$(awk -F '\t' '$3==".config/cmux" {print $1}' "$SNAP/roots.tsv")
+    assert test -n "$id"
+    cmp "$CASE_DIR/large.expected" "$SNAP/roots/$id/large-data"
+    python3 -I - "$file" "$SNAP/roots/$id/large-data" <<'PY'
+from pathlib import Path
+import sys
+live, saved = map(Path, sys.argv[1:])
+before = live.stat()
+assert saved.stat().st_mtime_ns == before.st_mtime_ns, 'Snapshot lost large-file mtime'
+with live.open('r+b') as stream:
+    for _ in range(51):
+        stream.write(b'B' * 1024 * 1024)
+after = live.stat()
+assert after.st_ino == before.st_ino, 'Must rewrite the existing inode'
+assert after.st_size == before.st_size == 51 * 1024 * 1024
+assert after.st_mtime_ns != before.st_mtime_ns, 'Rewritten file needs a different mtime'
+PY
+    expect 0 rollback
+    cmp "$CASE_DIR/large.expected" "$file"
+    inspect "$CASE_DIR/large.expected" > "$CASE_DIR/large.expected.json"
+    inspect "$file" > "$CASE_DIR/large.restored.json"
+    cmp "$CASE_DIR/large.expected.json" "$CASE_DIR/large.restored.json"
+    assert_old
+    assert test "$mtime_result" = 0
+}
+
+T46() {
+    local record snapshot old_inode
+    old_inode=$(stat -f %i "$APP")
+    cp -p "$ICON_DIR/reapply.sh" "$CASE_DIR/hook.original"
+    inspect "$ICON_DIR" > "$CASE_DIR/icon.before"
+    CMUX_UPD_TEST_FAIL_HOOK_UPGRADE=1 expect 5 traced_install "$CASE_DIR/hook-failure.trace"
+    python3 -I - "$TEST_DIR/check-protected-trace.py" "$CASE_DIR/hook-failure.trace" "$APP" "$STATE" <<'PYCODE'
+from pathlib import Path
+import runpy, sys
+parse = runpy.run_path(sys.argv[1])['commands']
+rows = list(parse(Path(sys.argv[2]).read_text()))
+app, state = sys.argv[3:]
+swaps = [i for i, args in enumerate(rows) if Path(args[0]).name == 'mv'
+         and len(args) >= 3 and args[-1] == app and args[-2].startswith(state + '/staged/')]
+hooks = [i for i, args in enumerate(rows) if args[0] == 'upgrade_hook']
+assert swaps and hooks and swaps[0] < hooks[0], 'Failure must occur after NEXT was swapped in'
+restores = [i for i, args in enumerate(rows) if Path(args[0]).name == 'mv'
+            and len(args) >= 3 and args[-1] == app and args[-2].startswith(state + '/backups/')]
+assert restores and hooks[0] < restores[-1], 'Hook failure must rename the old backup back into place'
+PYCODE
+    assert grep -Eiq 'hook.*(fail|error)|(fail|error).*hook' "$CASE_DIR/command.out"
+    assert_old
+    assert test "$(stat -f %i "$APP")" = "$old_inode"
+    assert test "$(generation "$APP")" = legacy
+    cmp "$CASE_DIR/hook.original" "$ICON_DIR/reapply.sh"
+    inspect "$ICON_DIR" > "$CASE_DIR/icon.after"
+    cmp "$CASE_DIR/icon.before" "$CASE_DIR/icon.after"
+    # The hook failure must not be published as a completed install.
+    record=$(find "$STATE/records" -name '*.env' -type f -print)
+    assert test -f "$record"
+    assert test -z "$(field "$record" completed_at)"
+    snapshot=$(field "$record" snapshot_dir)
+    assert test -f "$snapshot/snapshot.ok"
+    cmp "$CASE_DIR/hook.original" "$snapshot/hook/script"
+    assert test ! -e "$STATE/.lock"
+    expect 0 install
+    assert test "$(generation "$APP")" = next
+    assert_pristine_install
+}
+
+T47() {
+    local r1 r2 marker=$HOME/.config/cmux/marker
+    expect 0 install
+    r1=$(field "$STATE/state.env" runid)
+    expect 0 rollback
+    assert_old
+    assert test -n "$(field "$STATE/records/$r1.env" rolled_back_at)"
+    cp -p "$STATE/state.env" "$CASE_DIR/r1-state.env"
+    cp -p "$STATE/records/$r1.env" "$CASE_DIR/r1-record.env"
+
+    # R2 has its own profile snapshot as well as a real swapped NEXT app and
+    # backup. Like T27, remove completion to simulate interruption after swap.
+    printf 'R2 profile before interrupted install\n' > "$marker"
+    cp -p "$marker" "$CASE_DIR/r2-marker"
+    expect 0 install
+    load_state
+    r2=$(field "$STATE/state.env" runid)
+    assert test "$r1" != "$r2"
+    assert test -d "$BACK"
+    assert test -f "$SNAP/snapshot.ok"
+    assert test "$(generation "$APP")" = next
+    sed '/^completed_at=/d; /^rolled_back_at=/d' "$STATE/state.env" > "$STATE/records/$r2.env"
+    cp -p "$CASE_DIR/r1-state.env" "$STATE/state.env"
+    printf 'R2 data written by NEXT\n' > "$marker"
+    python3 -I - "$STATE/records/$r1.env" "$STATE/records/$r2.env" <<'PY'
+from pathlib import Path
+import sys
+first, second = map(Path, sys.argv[1:])
+assert first.name < second.name, 'Interrupted R2 must sort after completed R1'
+assert first.stat().st_mtime_ns < second.stat().st_mtime_ns, 'R2 must also be newest by mtime'
+PY
+    # No --run-id: stale state.env must not hide a more recent interrupted run.
+    expect 0 rollback
+    assert_old
+    cmp "$CASE_DIR/r2-marker" "$marker"
+    assert test -n "$(field "$STATE/records/$r2.env" rolled_back_at)"
+    cmp "$CASE_DIR/r1-record.env" "$STATE/records/$r1.env"
+}
+
+T48() {
+    # The new test-only seam must propagate discovery failure through callers
+    # using pipelines/process substitutions, before any app rename occurs.
+    local old_inode
+    old_inode=$(stat -f %i "$APP")
+    CMUX_UPD_TEST_FAIL_DISCOVERY=1 expect 6 install
+    assert grep -Eiq 'discover|enumerat|inventory' "$CASE_DIR/command.out"
+    assert_old
+    assert test "$(stat -f %i "$APP")" = "$old_inode"
+    inspect "$HOME" > "$CASE_DIR/discovery.home.after"
+    cmp "$CASE_DIR/home.before" "$CASE_DIR/discovery.home.after"
+    assert test ! -e "$STATE/state.env"
+    assert test ! -d "$STATE/backups"
+    assert test ! -e "$STATE/.lock"
+    expect 0 install
+    assert_pristine_install
+}
+
+T49() {
+    local directory inner result=0
+    python3 -I "$TEST_DIR/check-protected-trace.py" --self-test
+    for directory in Containers 'Group Containers'; do
+        inner=$HOME/Library/$directory/com.cmuxterm.app.nightly.share/blocked
+        mkdir -p "$inner"
+        printf 'protected marker: %s\n' "$directory" > "$inner/marker"
+        chmod 000 "$inner"
+        UNREADABLE_DIRS+=("$inner")
+    done
+    python3 -I - "${UNREADABLE_DIRS[@]}" <<'PY'
+from pathlib import Path
+import sys
+for value in sys.argv[1:]:
+    path = Path(value)
+    try:
+        list(path.iterdir())
+    except PermissionError:
+        continue
+    raise AssertionError(f'Protected fixture is readable: {path}; run without root privileges')
+PY
+    # Xtrace observes absolute commands too, including Perl File::Find calls
+    # that a PATH shim would miss. dry-run also covers report_roots sizing.
+    expect 0 traced_install "$CASE_DIR/protected-dry.trace" --dry-run
+    expect 0 traced_install "$CASE_DIR/protected-install.trace"
+    load_state
+    python3 -I "$TEST_DIR/check-protected-trace.py" "$HOME" \
+        "$CASE_DIR/protected-dry.trace" "$CASE_DIR/protected-install.trace" || result=1
+    python3 -I - "$HOME" "$SNAP/inventory.tsv" "$SNAP/roots.tsv" <<'PY'
+import csv
+from pathlib import Path
+import sys
+home, inventory, roots = map(Path, sys.argv[1:])
+with inventory.open() as stream:
+    rows = list(csv.reader(stream, delimiter='\t'))[1:]
+protected = [row for row in rows if any(row[0].startswith(str(home / 'Library' / name) + '/')
+                                      for name in ('Containers', 'Group Containers'))]
+for directory in ('Containers', 'Group Containers'):
+    expected = str(home / 'Library' / directory / 'com.cmuxterm.app.nightly.share')
+    assert sum(row[0] == expected for row in protected) == 1, (expected, protected)
+assert all(len(row) == 4 and row[2:] == ['not measured (protected)', 'n'] for row in protected), protected
+assert all('/blocked' not in row[0] for row in rows), 'Inventory descended into a protected root'
+with roots.open() as stream:
+    for row in csv.reader(stream, delimiter='\t'):
+        assert not row[2].startswith(('Library/Containers/', 'Library/Group Containers/')), row
+PY
+    for inner in "${UNREADABLE_DIRS[@]}"; do chmod 700 "$inner"; done
+    for directory in Containers 'Group Containers'; do
+        assert grep -Fxq "protected marker: $directory" \
+            "$HOME/Library/$directory/com.cmuxterm.app.nightly.share/blocked/marker"
+    done
+    assert test "$(generation "$APP")" = next
+    assert test "$result" = 0
 }

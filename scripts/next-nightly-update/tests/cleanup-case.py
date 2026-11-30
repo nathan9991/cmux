@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import plistlib
+import stat
 import subprocess
 import sys
 
@@ -43,7 +44,13 @@ for image in plistlib.loads(info.stdout).get('images', []):
 if failed:
     raise SystemExit(1)
 
-# T14/T39 and nested setups can leave unwritable scratch on failure. Only walk
-# after all private mounts are gone; never follow fixture symlinks.
-for root, _dirs, _files in os.walk(case_dir, followlinks=False):
-    os.chmod(root, os.stat(root).st_mode | 0o200)
+# T14/T39/T49 can leave unwritable or unreadable scratch on failure. Unlock
+# children before os.walk enters them, only after private mounts are gone.
+# Never follow fixture symlinks, including the protected-container link fixture.
+for root, dirs, _files in os.walk(case_dir, followlinks=False):
+    os.chmod(root, os.stat(root).st_mode | 0o700)
+    for name in dirs:
+        child = Path(root) / name
+        mode = child.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            os.chmod(child, mode | 0o700)
