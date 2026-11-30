@@ -12,6 +12,9 @@ export CMUX_UPD_NO_LSREGISTER=1
 # shellcheck source=../lib/common.sh
 . "$UPD_PACKAGE_DIR/lib/common.sh"
 
+# Trace parsing must complete promptly even with full bundle fingerprints.
+python3 -I "$TEST_DIR/check-protected-trace.py" --self-test
+
 # Plist files can encode the same dictionary as binary or XML.
 /usr/libexec/PlistBuddy -c 'Add :theme string spike' "$WORK/prefs.xml" >/dev/null
 /usr/libexec/PlistBuddy -c 'Add :fontSize integer 15' "$WORK/prefs.xml"
@@ -73,14 +76,18 @@ echo 'PASS pristine stage only; icon patches, extra entries and large-file corru
 mkdir -p "$APP/Contents/Frameworks/CmuxNextApp.framework"
 /usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string $CMUX_BUNDLE_ID" "$APP/Contents/Info.plist" >/dev/null
 RESULT=0
-(block_running BLOCKED 123 '/bin/bash /package/rollback-next.sh --run-id example') > "$WORK/message" || RESULT=$?
+(block_running BLOCKED $'123\t/bin/sleep\n456\t/Applications/cmux NIGHTLY.app/Contents/MacOS/cmux' '/bin/bash /package/rollback-next.sh --run-id example') > "$WORK/message" || RESULT=$?
 [ "$RESULT" = 75 ]
+grep -Fxq '  pid 123: /bin/sleep' "$WORK/message"
+grep -Fxq '  pid 456: /Applications/cmux NIGHTLY.app/Contents/MacOS/cmux' "$WORK/message"
 grep -Fxq "$RUNNING_QUIT_MESSAGE" "$WORK/message"
 grep -Fxq '/bin/bash /package/rollback-next.sh --run-id example' "$WORK/message"
 rmdir "$APP/Contents/Frameworks/CmuxNextApp.framework"
 RESULT=0
-(block_running BLOCKED 123 '/bin/bash /package/install-next.sh --dmg /example.dmg') > "$WORK/message" || RESULT=$?
+(block_running BLOCKED $'123\t/bin/sleep\n456\t/Applications/cmux NIGHTLY.app/Contents/MacOS/cmux' '/bin/bash /package/install-next.sh --dmg /example.dmg') > "$WORK/message" || RESULT=$?
 [ "$RESULT" = 75 ]
+grep -Fxq '  pid 123: /bin/sleep' "$WORK/message"
+grep -Fxq '  pid 456: /Applications/cmux NIGHTLY.app/Contents/MacOS/cmux' "$WORK/message"
 grep -Fxq "$LEGACY_RUNNING_QUIT_MESSAGE" "$WORK/message"
 grep -Fxq '/bin/bash /package/install-next.sh --dmg /example.dmg' "$WORK/message"
 echo 'PASS NEXT/legacy exit-75 guidance and exact rerun command'

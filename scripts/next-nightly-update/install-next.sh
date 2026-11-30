@@ -32,21 +32,6 @@ while [ "$#" -gt 0 ]; do
 RERUN=$(printf '%q ' "${RERUN_ARGS[@]}")
 validate_paths
 detect_app
-run_state() {
-    if [ -n "$(field "$1" rolled_back_at)" ]; then printf 'rolled back\n'
-    elif [ -n "$(field "$1" completed_at)" ]; then printf 'completed\n'
-    else printf 'interrupted\n'; fi
-}
-run_records() (
-    shopt -s nullglob
-    local record id
-    for record in "$STATE/records/"*.env; do printf '%s\n' "$record"; done
-    # Older packages may have only the latest record.
-    if [ -f "$STATE/state.env" ]; then
-        id=$(field "$STATE/state.env" runid)
-        if [ ! -f "$STATE/records/$id.env" ]; then printf '%s\n' "$STATE/state.env"; fi
-    fi
-)
 refuse_interrupted_install() {
     local record id backup
     case "$GENERATION" in missing|next) ;; *) return 0 ;; esac
@@ -245,9 +230,18 @@ if [ "$SWAPPED" != 1 ]; then
     permission_message
     die 5 'Swap failed; old app restored. Snapshot and staged app retained.'
 fi
-SWAP_PENDING=0
 HOOK_PENDING=1
-upgrade_hook
+if ! upgrade_hook; then
+    log 'ERROR: hook upgrade failed after the app swap; restoring the previous installation.'
+    mv "$APP" "$STAGE/$CMUX_APP_NAME" || die 5 "Hook upgrade failed; could not return NEXT to staging. Old app remains at $BACKUP"
+    if [ "$HAD_APP" = 1 ]; then
+        mv "$BACKUP" "$APP" || die 5 "Hook upgrade failed; could not restore old app from $BACKUP"
+    fi
+    SWAP_PENDING=0
+    restore_failed_hook || die 5 "Hook upgrade failed; app swap undone, but restore the hook from $SNAPSHOT/hook before retrying."
+    die 5 'Hook upgrade failed; app swap undone and original hook restored. Snapshot and staged NEXT app retained; rerun to retry.'
+fi
+SWAP_PENDING=0
 HOOK_PENDING=0
 if [ "$HAD_APP" = 1 ]; then unregister_app "$BACKUP"; fi
 register_app "$APP"

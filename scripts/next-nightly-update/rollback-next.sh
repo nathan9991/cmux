@@ -23,8 +23,8 @@ while [ "$#" -gt 0 ]; do
 validate_paths
 case "$SELECTED_RUN" in *[!a-zA-Z0-9_-]*) die 2 'Invalid run id.' ;; esac
 load_record() {
-    RECORD=$STATE/state.env
-    if [ -n "$SELECTED_RUN" ]; then RECORD=$STATE/records/$SELECTED_RUN.env; fi
+    if [ -n "$SELECTED_RUN" ]; then RECORD=$STATE/records/$SELECTED_RUN.env
+    else RECORD=$(latest_run_record) || die 6 'Could not select the newest install record.'; fi
     [ -f "$RECORD" ] || die 6 'No install record; specify an existing --run-id.'
     RECORD_RUNID=$(field "$RECORD" runid)
     case "$RECORD_RUNID" in ''|*[!a-zA-Z0-9_-]*) die 6 'Invalid recorded run id.' ;; esac
@@ -60,24 +60,33 @@ prefs_match() {
     fi
 }
 extra_current_roots() {
-    local rel
+    local rel roots
+    roots=$(all_roots) || return 1
     while IFS= read -r rel; do
         [ "$(snapshot_policy "$rel")" = snapshot ] || continue
         if ! awk -F '\t' -v p="$rel" '$3==p {found=1} END {exit !found}' "$SNAPSHOT/roots.tsv"; then
             if exists "$UPD_HOME/$rel"; then printf '%s\n' "$rel"; fi
         fi
-    done < <(all_roots)
+    done <<< "$roots"
 }
 profile_matches() {
-    local id state rel kind path
+    local id state rel kind path extra
     while IFS=$'\t' read -r id state rel; do
         [ "$(root_policy "$rel")" = snapshot ] || continue
         snapshot_root_matches "$id" "$rel" || return 1
     done < "$SNAPSHOT/roots.tsv"
-    [ -z "$(extra_current_roots)" ] || return 1
+    extra=$(extra_current_roots) || return 1
+    [ -z "$extra" ] || return 1
     prefs_match || return 1
-    for kind in script icon_dir; do
-        case "$kind" in script) path=$HOOK_PATH ;; icon_dir) path=$ICON_DIR ;; esac
+    for kind in script icon_dir icon_target; do
+        case "$kind" in
+            script) path=$HOOK_PATH ;;
+            icon_dir) path=$ICON_DIR ;;
+            icon_target)
+                [ -f "$SNAPSHOT/hook/icon_target.path" ] || continue
+                path=$(cat "$SNAPSHOT/hook/icon_target.path") || return 1
+                protected_container "$path" && return 1 ;;
+        esac
         same_fingerprint "$path" "$SNAPSHOT/hook/$kind.fingerprint" || return 1
     done
 }
@@ -112,7 +121,13 @@ validate_snapshot() {
             same_fingerprint "$SNAPSHOT/prefs/link" "$SNAPSHOT/prefs/link.fingerprint" || die 6 'Damaged preferences link snapshot.'
         fi
     fi
-    for kind in bashrc script icon_dir; do
+    for kind in bashrc script icon_dir icon_target; do
+        if [ "$kind" = icon_target ]; then
+            [ -f "$SNAPSHOT/hook/icon_target.path" ] || continue
+            target=$(cat "$SNAPSHOT/hook/icon_target.path") || die 6 'Unreadable icon target record.'
+            valid_path "$target"
+            protected_container "$target" && die 6 'Recorded icon target is protected; refusing rollback.'
+        fi
         same_fingerprint "$SNAPSHOT/hook/$kind" "$SNAPSHOT/hook/$kind.fingerprint" || die 6 "Damaged hook snapshot: $kind"
     done
 }
@@ -277,6 +292,7 @@ load_record
 already_rolled_back
 validate_restore_source
 validate_snapshot
+EXTRA_ROOTS=$(extra_current_roots) || die 6 'Profile discovery failed; refusing rollback before any restore.'
 start_log rollback
 PIDS=$(running_pids) || die 6 'Cannot inspect running processes; refusing rollback.'
 [ -z "$PIDS" ] || block_running 'ROLLBACK BLOCKED.' "$PIDS" "$RERUN"
@@ -298,6 +314,14 @@ if [ "${CMUX_UPD_TEST_FAIL_AFTER_APP_RESTORE:-0}" = 1 ]; then
 fi
 restore_prefs || rollback_failure "preferences $PREF_DOMAIN"
 log 'Restoring original hook.'
+if [ -f "$SNAPSHOT/hook/icon_target.path" ]; then
+    TARGET=$(cat "$SNAPSHOT/hook/icon_target.path")
+    if protected_container "$TARGET"; then rollback_failure "protected icon target $TARGET"
+    else
+        restore_path "$TARGET" "$SNAPSHOT/hook/icon_target" "$SNAPSHOT/hook/icon_target.fingerprint" "$DISPLACED/hook/icon_target" ||
+            rollback_failure "icon target $TARGET"
+    fi
+fi
 restore_path "$ICON_DIR" "$SNAPSHOT/hook/icon_dir" "$SNAPSHOT/hook/icon_dir.fingerprint" "$DISPLACED/hook/icon_dir" || rollback_failure "hook $ICON_DIR"
 # A script inside ICON_DIR has already been attempted with that directory.
 case "$HOOK_PATH" in "$ICON_DIR/"*) ;; *)
@@ -317,10 +341,11 @@ while IFS=$'\t' read -r ID _ROOT_STATE REL; do
     restore_path "$UPD_HOME/$REL" "$SNAPSHOT/roots/$ID" "$SNAPSHOT/fingerprints/$ID" "$DISPLACED/profile/$REL" || rollback_failure "profile root $REL"
 done < "$SNAPSHOT/roots.tsv"
 while IFS= read -r REL; do
+    [ -n "$REL" ] || continue
     log "Displacing profile root created after snapshot: $REL"
     if ! protected_entry "$UPD_HOME/$REL" && mkdir -p "$(dirname "$DISPLACED/profile/$REL")" && mv "$UPD_HOME/$REL" "$DISPLACED/profile/$REL"; then :
     else rollback_failure "new profile root $REL"; fi
-done < <(extra_current_roots)
+done <<< "$EXTRA_ROOTS"
 if profile_matches; then log 'Restored profile matches snapshot.'
 else rollback_failure 'profile verification'; fi
 log "Rollback summary: $FAILURES failures. Displaced app/data preserved at $DISPLACED."

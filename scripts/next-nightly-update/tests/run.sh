@@ -74,16 +74,18 @@ cleanup_case() {
     local rc=$? pid pids directory
     trap - EXIT
     trap '' INT TERM HUP
+    # Restore permissions before any wait so a stuck child cannot prevent the
+    # outer supervisor from deleting T49's protected fixtures after timeout.
+    for directory in "${UNREADABLE_DIRS[@]:-}"; do
+        [ -z "$directory" ] || chmod u+rwx "$directory" 2>/dev/null || :
+    done
+    if [ -n "${NONWRITABLE_DIR:-}" ]; then chmod u+w "$NONWRITABLE_DIR" 2>/dev/null || :; fi
     # Use this shell's job table, not process-name matching or reset/stale PID
     # variables. This includes DUMMY_PID, SERVER_PID and JOB_PID across setups.
     pids=$(jobs -p)
     for pid in $pids; do kill -TERM "$pid" 2>/dev/null || :; done
     # The outer supervisor bounds this wait and kills stubborn descendants.
     for pid in $pids; do wait "$pid" 2>/dev/null || :; done
-    for directory in "${UNREADABLE_DIRS[@]:-}"; do
-        [ -z "$directory" ] || chmod u+rwx "$directory" 2>/dev/null || :
-    done
-    if [ -n "${NONWRITABLE_DIR:-}" ]; then chmod u+w "$NONWRITABLE_DIR" 2>/dev/null || :; fi
     if [ -n "${TEST_MOUNT:-}" ]; then /usr/bin/hdiutil detach "$TEST_MOUNT" </dev/null >/dev/null 2>&1 || :; fi
     if [ -n "${APPS_DIR:-}" ]; then chmod u+w "$APPS_DIR" 2>/dev/null || :; fi
     exit "$rc"
@@ -615,7 +617,7 @@ T15() {
     start_dummy "$HOME/Library/Application Support/cmux-tui/host-exe/abc/cmux-tui-host"
     inspect "$SB" > "$CASE_DIR/before"
     expect 75 rollback
-    assert grep -Fq "pids $DUMMY_PID" "$CASE_DIR/command.out"
+    assert grep -Fxq "  pid $DUMMY_PID: /bin/sleep" "$CASE_DIR/command.out"
     assert grep -Fq 'Quit cmux NIGHTLY and end its terminal sessions: press Shift-Cmd-P (command palette), run "Quit and End Sessions, Keep Layout", wait ~40 s, then run:' "$CASE_DIR/command.out"
     inspect "$SB" > "$CASE_DIR/after"; cmp "$CASE_DIR/before" "$CASE_DIR/after"
     assert test ! -d "$STATE/rollback-displaced"
@@ -644,7 +646,7 @@ T16() {
     stop_dummy
     start_dummy "$APP/Contents/Resources/bin/cmux-tui"
     expect 75 install
-    assert grep -Fq "pids $DUMMY_PID" "$CASE_DIR/command.out"
+    assert grep -Fxq "  pid $DUMMY_PID: /bin/sleep" "$CASE_DIR/command.out"
     assert test -f "$STATE/staged/$CMUX_NEXT_BUILD/staged.ok"
     assert test ! -d "$STATE/snapshots"
     assert_old

@@ -44,14 +44,20 @@ NEXT app, both install and rollback say:
 
 > Quit cmux NIGHTLY and end its terminal sessions: press Shift-Cmd-P (command palette), run "Quit and End Sessions, Keep Layout", wait ~40 s, then run:
 
-For a legacy app, Cmd-Q is enough. Both tools report blocking pids without killing
-them. Detection matches the start of argv[0], preserving spaces in paths,
+For a legacy app, Cmd-Q is enough. Both tools list each blocker on its own line
+as `  pid <N>: <executable path>` without killing it. Detection matches the
+start of argv[0], preserving spaces in paths,
 anywhere under `APPS_DIR/cmux NIGHTLY.app/` (including `Contents/Resources/bin/`
 helpers such as cmux-tui, acpmux and optchat-chief), or under
 `HOME/Library/Application Support/cmux-tui/host-exe/` (terminal hosts).
 Arguments merely mentioning those paths do not count. Both tools also inspect
 executable mappings with one `/usr/sbin/lsof -nP -w -F pn -d txt` scan, so relative
-or bare argv[0] names cannot hide a running helper. Every lsof invocation has a
+or bare argv[0] names cannot hide a running helper. Only the first `n` record
+after each `p` record counts: that process's own executable must be under the app
+or host-exe directory. Later mappings of resources or Mach-O plugins by outside
+processes (such as NotificationCenter, usernoted or a Dock helper) do not block.
+The pure `lsof_blockers` parser uses path boundaries, with no Mach-O magic check
+or system-process allowlist. Every lsof invocation has a
 ten-second deadline; a timeout fails closed just like an inspection error. A running
 `gui/UID/com.cmuxterm.app.nightly.server` or `.launch-preread` launchd service
 also blocks the operation. If lsof is unavailable or errors, the operation
@@ -83,7 +89,13 @@ installed bundle pristine. The already-installed NEXT path still calls the icon
 tool, which defers until the current main process is running. A deferred rerun
 exits 0 without new snapshots, backups or stamp changes; only logs may change.
 Recovery data is prepared before the swap; hook upgrade and backup unregistration
-run only after the swap succeeds. A failed swap leaves the hook, debounce stamp and HOME intact. If no icon exists in
+run only after the swap succeeds. A failed swap leaves the hook, debounce stamp and HOME intact. If the hook
+upgrade fails after a successful swap, the installer returns NEXT to staging,
+renames the old app back, restores the original hook and exits 5. The snapshot
+and incomplete run record remain for inspection; no completion is published.
+For a symlinked icon directory, its target contents are saved separately and
+restored along with the link during both failed installation and rollback.
+If no icon exists in
 the icon directory or package, installation warns and keeps the stock icon.
 A differing existing icon is preserved; reapply refuses to use it.
 
@@ -104,7 +116,11 @@ cd "$HOME/Downloads/cmux-next-update"
 /bin/bash ./rollback-next.sh
 ```
 
-Use `--run-id ID` to select a previous transaction. Every successful install
+Without `--run-id`, rollback selects the newest run record by its timestamped
+run id, including an interrupted run with its backup present, even when
+`state.env` still refers to an older completed or rolled-back run. Older packages
+with only `state.env` remain supported. Use `--run-id ID` to select a specific
+transaction. Every successful install
 prints its exact rollback command. If its app backup is missing, supply a copy
 source explicitly:
 
@@ -153,21 +169,29 @@ the old app. Keep the state directory: it contains the app backups and recovery
 records. After moving an app out of the applications directory, both tools
 unregister its new backup/displaced path with `lsregister -u` on a best-effort
 basis, then register the installed/restored app. `CMUX_UPD_NO_LSREGISTER=1`
-skips both operations.
+skips both operations. Rollback does not unregister NEXT's optional login or
+background agents. Those agents are registered only if the user enabled NEXT's
+server or background features.
 
 ## Profile and hook records
 
 Each install transaction has `snapshots/<runid>/snapshot.ok`, written last.
 `roots.tsv` maps root ids to relative home paths and present/absent state;
 `fingerprints/` contains sorted relative paths, modes, types and file sizes,
-plus SHA-256 for files smaller than 50 MiB. Larger files use size only.
+plus SHA-256 for files smaller than 50 MiB. Files at least 50 MiB use size and
+mtime, so a same-size rewrite with a changed mtime triggers restoration. Their
+fifth fingerprint column contains `mtime:<seconds>` with fractional precision
+instead of a hash; full app-stage fingerprints continue hashing every file.
 Sockets, FIFOs and other special nodes are excluded from both the copy and its
 fingerprint. Directory snapshots use pax-format tar with an explicit member list
 without recursion, preserving nanosecond file mtimes, modes, xattrs and links; ditto never traverses a profile
-directory containing FIFOs. Files and links use `cp`, with cloning when available.
+directory containing FIFOs. Files and links use `cp -p`, with cloning when available, preserving mtimes.
 Fingerprints are computed from the saved copies, then compared with the live
 trees before `snapshot.ok` is written. A mismatch retries the snapshot once;
 a second failure exits 6 before upgrading the hook or swapping the app.
+Discovery output is written to a temporary snapshot file and its exit status is
+checked before consumption. Enumeration failures abort with exit 6 before any
+swap; a partial discovery list cannot publish `snapshot.ok`.
 
 Nested symlinks and dangling links are copied and fingerprinted as link strings.
 When a root itself is a symlink to existing content, its resolved target path,
@@ -178,7 +202,13 @@ original root link.
 If NEXT moves a legacy file or directory into a cmux-next root and leaves a
 symlink behind, rollback displaces the link and restores the original real
 file/directory. The NEXT target data stays in place.
-`inventory.tsv` records paths, kinds, bytes and snapshot status.
+`inventory.tsv` records paths, kinds, bytes and snapshot status. Anything under
+`Library/Containers` or `Library/Group Containers` is inventoried by name only:
+only the parent directory names may be listed. The updater never traverses,
+sizes, copies or lists inside those entries. Their size is
+`not measured (protected)` in `inventory.tsv`, `--dry-run` and `--status`, and
+they are never snapshotted or restored. Paths resolving into protected
+containers receive the same protection.
 
 Known roots, relative to the selected home:
 
@@ -439,15 +469,17 @@ Logs are `STATE/logs/install-<runid>.log` and
 ```bash
 /bin/bash scripts/next-nightly-update/tests/run.sh
 /bin/bash scripts/next-nightly-update/tests/run.sh T1 T7 T9
+# Round 9 regressions:
+/bin/bash scripts/next-nightly-update/tests/run.sh T42 T43 T44 T45 T46 T47 T48 T49
 # Checks that need neither DMG mounts nor process listing:
 /bin/bash scripts/next-nightly-update/tests/check-helpers.sh
 /bin/bash scripts/next-nightly-update/tests/run.sh T18
-/bin/bash scripts/next-nightly-update/tests/run.sh T19
+/bin/bash scripts/next-nightly-update/tests/run.sh T19 T28 T35 T36 T43
 # No DMG mounts, but real process inspection is required:
 /bin/bash scripts/next-nightly-update/tests/run.sh T17
 ```
 
-T1–T14 cover read-only plans, interrupted/corrupt artifacts, running-app blocks,
+The default suite contains 49 cases, T1–T49. T1–T14 cover read-only plans, interrupted/corrupt artifacts, running-app blocks,
 full install, idempotence, exact rollback and displaced data, reinstall, both
 icon generations, swap compensation, locks, wrong bundle identity and permission
 failure. Each uses a fresh temporary sandbox under `tests/`, synthetic HOME,
@@ -521,6 +553,13 @@ check, not permission to use the package on live data.
 the two app renames, exercises restoring the old app, and returns 5. Never set it
 for a normal installation.
 
+`CMUX_UPD_TEST_FAIL_HOOK_UPGRADE=1` is **test-only**: it fails after NEXT has been
+swapped in and the primary hook has been replaced, exercising swap undo and
+restoration of the original hook with exit 5.
+
+`CMUX_UPD_TEST_FAIL_DISCOVERY=1` is **test-only**: it injects a root-enumeration
+failure. Installation exits 6 before a swap and reports the discovery failure.
+
 `CMUX_UPD_TEST_FAIL_AFTER_APP_RESTORE=1` is **test-only**: rollback exits 5 after
 the app step, before restoring preferences, hook or profile and without recording
 completion. Unset it and rerun rollback to finish.
@@ -529,25 +568,42 @@ completion. Unset it and rerun rollback to finish.
 publishing `snapshot.ok`, installation polls for that file for up to 20 seconds,
 then repeats the running-process check before swapping or upgrading the hook.
 The regression suite starts a process during this hold and releases it by creating
-the file. Leave both test controls unset for normal use.
+the file. Leave all test controls unset for normal use.
 
 ## Validation on this checkout
 
-Round 7d addresses T7, T26–T28, T32–T34 and T36 in the shipped scripts.
-The regression tests are unchanged, and no commits were made.
+Round 9c implements T42–T49 in the shipped scripts. Round 9d updates the older
+exit-75 assertions to match each pid and executable path, and fixes the trace
+parser used by T46/T49: large multiline fingerprints are tokenized once per
+command instead of repeatedly after every line. Both installers had exited
+before the test parser stalled. T49 restores fixture permissions in its exit
+trap before waiting for child processes. No commits were made.
 
-Bash 3.2 syntax, ShellCheck, the helper checks and T19/T28/T35/T36 pass.
-The hook-order and rollback-trap static guards pass. Temporary fixtures with
-process inspection stubbed in a private package copy verify invalid-backup
-rejection before writes, interrupted-install refusal and status history,
-partial-rollback resume, preservation of edited `.bashrc`, the debounce fast
-path and deferral log rate limiting.
+T42 excludes outside resource/plugin mappings; T43 checks the
+pure first-name parser; T44 requires pid/path diagnostics; T45 checks large-file
+mtimes and restoration; T46 checks hook failure recovery; T47 selects the newest
+interrupted record; T48 checks discovery failure; T49 traces protected access.
 
-The supervisor runs the DMG and real process/mapping suite. Those integration
-cases are not claimed as passing here. Localization review covers the English
-CLI messages and README; these standalone tools have no translated catalogs.
-The audit found no changed keys and no parity errors in 11 catalogs.
+Run all 49 cases with `/bin/bash scripts/next-nightly-update/tests/run.sh`, or
+pass case names as shown above. Use a real Python 3 installation on PATH for
+the test harness, not the system Command Line Tools shim. Shipped scripts do
+not require Python or developer tools.
+
+Bash 3.2 syntax, ShellCheck, helper checks and T19/T28/T35/T36/T43 pass in
+round 9d. The large-trace regression has a 30-second parsing deadline and passes
+in about 3 seconds after the fix. Cleanup restores protected fixture
+permissions on success, failure and TERM. T18's test body passes directly; the
+suite's separate cleanup phase timed out once at 30 seconds, and an independent
+cleanup run passed.
+
+Round 9c's disposable fixtures also verified mtime detection/preservation, the installer swap
+segment undo, newest-record selection, discovery failure and symlinked hook
+recovery/rollback. These checks do not establish DMG or process integration.
+The localization audit found no changed translation keys and no parity errors
+in 11 catalogs; the standalone CLI messages and README have no catalogs.
+The supervisor runs the DMG and real process/mapping suite; those integration
+cases are not claimed as passing by the editing agent. Missing fixtures and
+unavailable runtime prerequisites are reported as SKIP, not PASS.
 
 The macOS 26.1 Gatekeeper/launch/Sparkle/Dock observations above are supplied VM
-evidence, not live-app tests run by this editing agent. No real cmux app, Dock,
-LaunchServices or preferences-service mutation was performed.
+evidence, not live-app tests run by this editing agent.

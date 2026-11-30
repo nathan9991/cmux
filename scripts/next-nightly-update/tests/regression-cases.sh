@@ -1,5 +1,5 @@
 #!/bin/bash
-# T22-T49: round 7a/8/9b regressions. Shipped code is deliberately unchanged.
+# T22-T49: installer, rollback and hook regressions.
 # shellcheck disable=SC2154
 T22() {
     local kind executable directory argv0
@@ -18,7 +18,7 @@ T22() {
         inspect "$APP" > "$CASE_DIR/app.before"
         start_relative_process "$directory" "$argv0" "$executable"
         expect 75 install
-        assert grep -Fq "pids $DUMMY_PID" "$CASE_DIR/command.out"
+        assert grep -Fxq "  pid $DUMMY_PID: $directory/$argv0" "$CASE_DIR/command.out"
         assert_old
         stop_dummy
         expect 0 install
@@ -31,7 +31,7 @@ T22() {
         inspect "$APP" > "$CASE_DIR/next.before"
         start_relative_process "$directory" "$argv0" "$executable"
         expect 75 rollback
-        assert grep -Fq "pids $DUMMY_PID" "$CASE_DIR/command.out"
+        assert grep -Fxq "  pid $DUMMY_PID: $directory/$argv0" "$CASE_DIR/command.out"
         inspect "$APP" > "$CASE_DIR/next.after"
         cmp "$CASE_DIR/next.before" "$CASE_DIR/next.after"
         assert test ! -d "$STATE/rollback-displaced"
@@ -282,7 +282,7 @@ T33() {
     JOB_PID=
     cat "$CASE_DIR/install.out"
     assert test "$result" = 75
-    assert grep -Fq "pids $DUMMY_PID" "$CASE_DIR/install.out"
+    assert grep -Fxq "  pid $DUMMY_PID: /bin/sleep" "$CASE_DIR/install.out"
     assert_old
     assert test "$(generation "$APP")" = legacy
     assert test ! -f "$STATE/state.env"
@@ -666,6 +666,7 @@ T46() {
     cp -p "$ICON_DIR/reapply.sh" "$CASE_DIR/hook.original"
     inspect "$ICON_DIR" > "$CASE_DIR/icon.before"
     CMUX_UPD_TEST_FAIL_HOOK_UPGRADE=1 expect 5 traced_install "$CASE_DIR/hook-failure.trace"
+    echo 'Verified hook-failure installer exited 5; checking trace.'
     python3 -I - "$TEST_DIR/check-protected-trace.py" "$CASE_DIR/hook-failure.trace" "$APP" "$STATE" <<'PYCODE'
 from pathlib import Path
 import runpy, sys
@@ -764,8 +765,8 @@ T49() {
         inner=$HOME/Library/$directory/com.cmuxterm.app.nightly.share/blocked
         mkdir -p "$inner"
         printf 'protected marker: %s\n' "$directory" > "$inner/marker"
-        chmod 000 "$inner"
         UNREADABLE_DIRS+=("$inner")
+        chmod 000 "$inner"
     done
     python3 -I - "${UNREADABLE_DIRS[@]}" <<'PY'
 from pathlib import Path
@@ -782,6 +783,7 @@ PY
     # that a PATH shim would miss. dry-run also covers report_roots sizing.
     expect 0 traced_install "$CASE_DIR/protected-dry.trace" --dry-run
     expect 0 traced_install "$CASE_DIR/protected-install.trace"
+    echo 'Verified protected-path installer exited 0; checking traces.'
     load_state
     python3 -I "$TEST_DIR/check-protected-trace.py" "$HOME" \
         "$CASE_DIR/protected-dry.trace" "$CASE_DIR/protected-install.trace" || result=1

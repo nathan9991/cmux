@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import signal
 import sys
 
 
@@ -20,20 +21,30 @@ READERS = {
 
 def commands(trace):
     pending = None
-    for line in trace.splitlines():
+    quote = None
+    escaped = False
+    for line in trace.splitlines(keepends=True):
         if pending is None:
             match = PREFIX.match(line)
             if not match:
                 continue
-            pending = line[match.end():]
-        else:
-            pending += '\n' + line
-        try:
-            args = shlex.split(pending)
-        except ValueError as error:
-            if 'No closing quotation' not in str(error):
-                raise
+            pending = []
+            line = line[match.end():]
+        pending.append(line)
+        # Track quoting once per character; retrying shlex.split after every
+        # continuation line made large fingerprint arguments take minutes.
+        for char in line:
+            if escaped:
+                escaped = False
+            elif char == '\\' and quote != "'":
+                escaped = True
+            elif quote is None and char in "'\"":
+                quote = char
+            elif char == quote:
+                quote = None
+        if quote is not None or escaped:
             continue
+        args = shlex.split(''.join(pending))
         if args:
             yield args
         pending = None
@@ -60,7 +71,25 @@ def violations(home, rows):
     return found
 
 
-def self_test():
+def parser_checks():
+    # Bash traces fingerprint comparisons as thousands of lines in one quoted
+    # argument. Also retain command-looking lines inside quotes as data.
+    manifest = ''.join(f'Contents/Resources/file-{n}\tf\t644\t42\t' + 'a' * 64 + '\n'
+                       for n in range(4500))
+    arguments = ['[', manifest, '=', manifest, ']']
+    quoted = ['printf', '%s\n', "a'b\\c\n+ find /tmp/data only\n\"quoted\"\n"]
+    trace = ('untraced diagnostic\n+ ' + shlex.join(arguments) + '\n++ '
+             + shlex.join(quoted) + '\n+ exit 5\n')
+    assert list(commands(trace)) == [arguments, quoted, ['exit', '5']]
+    assert list(commands('+ printf "a\\\"b\n+ data" c\\ d\n')) == [
+        ['printf', 'a"b\n+ data', 'c d']]
+    for incomplete in ("+ printf 'unfinished\n", '+ printf "unfinished\n'):
+        try:
+            list(commands(incomplete))
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError('Incomplete trace was accepted')
     home = '/tmp/cmux test home'
     for directory in ('Containers', 'Group Containers'):
         root = f'{home}/Library/{directory}'
@@ -73,6 +102,21 @@ def self_test():
         assert violations(home, list(commands(trace))), trace
         assert not violations(home, [['printf', '%s\n', target], ['find', root + '-other']])
     print('PASS protected-trace checker self-test')
+
+
+def self_test():
+    # Start the deadline after Python has launched. Process startup is not the
+    # regression: repeatedly parsing a growing multiline argument is.
+    def timeout(_signum, _frame):
+        raise AssertionError('Trace parser self-test exceeded 30 seconds')
+
+    previous = signal.signal(signal.SIGALRM, timeout)
+    signal.alarm(30)
+    try:
+        parser_checks()
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 if __name__ == '__main__':
