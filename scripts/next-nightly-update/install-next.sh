@@ -32,6 +32,34 @@ while [ "$#" -gt 0 ]; do
 RERUN=$(printf '%q ' "${RERUN_ARGS[@]}")
 validate_paths
 detect_app
+run_state() {
+    if [ -n "$(field "$1" rolled_back_at)" ]; then printf 'rolled back\n'
+    elif [ -n "$(field "$1" completed_at)" ]; then printf 'completed\n'
+    else printf 'interrupted\n'; fi
+}
+run_records() (
+    shopt -s nullglob
+    local record id
+    for record in "$STATE/records/"*.env; do printf '%s\n' "$record"; done
+    # Older packages may have only the latest record.
+    if [ -f "$STATE/state.env" ]; then
+        id=$(field "$STATE/state.env" runid)
+        if [ ! -f "$STATE/records/$id.env" ]; then printf '%s\n' "$STATE/state.env"; fi
+    fi
+)
+refuse_interrupted_install() {
+    local record id backup
+    case "$GENERATION" in missing|next) ;; *) return 0 ;; esac
+    while IFS= read -r record; do
+        [ "$(run_state "$record")" = interrupted ] || continue
+        backup=$(field "$record" backup_app)
+        exists "$backup" || continue
+        id=$(field "$record" runid)
+        log "Interrupted install $id; restore it before installing again:"
+        log "$(printf '%q ' /bin/bash "$UPD_PACKAGE_DIR/rollback-next.sh" --run-id "$id")"
+        exit 6
+    done < <(run_records)
+}
 if [ "$DRY_RUN" = 1 ]; then
     log "PLAN: generation=$GENERATION version=$VERSION app=$APP"
     log "Verify artifact ${DMG:-$STATE/downloads/$CMUX_NEXT_DMG_NAME} (sha256 $CMUX_NEXT_DMG_SHA256), require 3 GB free; stage and verify pristine $CMUX_NEXT_VERSION."
@@ -50,13 +78,18 @@ if [ "$STATUS" = 1 ]; then
         if [ -d "$STATE/$category" ]; then find "$STATE/$category" -mindepth 1 -maxdepth 1 -print; fi
     done
     if [ -f "$STATE/state.env" ]; then cat "$STATE/state.env"; else log 'No install record.'; fi
+    while IFS= read -r record; do
+        log "Run $(field "$record" runid): $(run_state "$record")"
+    done < <(run_records)
     /bin/bash "$UPD_PACKAGE_DIR/reapply-icon.sh" --check || :
     exit 0
 fi
+refuse_interrupted_install
 acquire_lock
-start_log install
 # Re-read after acquiring the lock to exclude a just-completed other install.
 detect_app
+refuse_interrupted_install
+start_log install
 log "Detected generation=$GENERATION version=$VERSION"
 if [ "$GENERATION" = next ] && [ "$BUILD" -ge "$CMUX_NEXT_BUILD" ]; then
     log "already on cmux NEXT NIGHTLY $VERSION"
@@ -174,6 +207,13 @@ PIDS=$(running_pids) || die 6 'Cannot inspect running processes; refusing to sna
 [ -d "$APPS_DIR" ] || die 5 "Applications directory is missing: $APPS_DIR"
 if [ "$(stat -f %d "$APPS_DIR")" != "$(stat -f %d "$STATE")" ]; then die 5 'APPS_DIR and STATE must be on the same volume for atomic renames.'; fi
 snapshot_profile
+# Test-only synchronization point for a process starting after the snapshot.
+if [ -n "${CMUX_UPD_TEST_HOLD_AFTER_SNAPSHOT:-}" ]; then
+    HOLD_DEADLINE=$((SECONDS + 20))
+    while [ ! -f "$CMUX_UPD_TEST_HOLD_AFTER_SNAPSHOT" ] && [ "$SECONDS" -lt "$HOLD_DEADLINE" ]; do
+        sleep 0.1
+    done
+fi
 PIDS=$(running_pids) || die 6 'Cannot inspect running processes; refusing to swap.'
 [ -z "$PIDS" ] || block_running 'STAGED: an app started after the snapshot; re-run to take a fresh snapshot.' "$PIDS" "$RERUN"
 BACKUP=$STATE/backups/$RUNID/$CMUX_APP_NAME

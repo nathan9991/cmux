@@ -291,6 +291,37 @@ verify_stage_contents() {
     [ -z "$differences" ]
 }
 plist_xml() { /usr/bin/plutil -convert xml1 -o - "$1"; }
+prefs_mode() {
+    # Read the account's home, not a test's substituted HOME. No shell expansion
+    # of user names or input, preferences access, or filesystem writes here.
+    local real_home
+    if [ -z "${CMUX_UPD_HOME:-}" ]; then printf 'bundle\n'; return; fi
+    real_home=$(/usr/bin/perl -e 'my @p=getpwuid($<); @p && length($p[7]) or exit 1; print "$p[7]\n"') || return 1
+    if [ "$CMUX_UPD_HOME" = "$real_home" ]; then printf 'bundle\n'; else printf 'file\n'; fi
+}
+export_bundle_prefs() {
+    # Return 2 only for a missing domain; other errors must abort the operation.
+    local output result=0
+    output=$(/usr/bin/defaults export "$CMUX_BUNDLE_ID" "$1" 2>&1) || result=$?
+    if [ "$result" = 0 ]; then
+        if [ "$1" = - ]; then printf '%s\n' "$output"; fi
+        return 0
+    fi
+    case "$output" in *"$CMUX_BUNDLE_ID"*'does not exist'*) return 2 ;; esac
+    log "ERROR: could not export preferences: $output" >&2
+    return 1
+}
+bundle_prefs_match() {
+    local current saved result=0
+    current=$(export_bundle_prefs -) || result=$?
+    if [ "$(field "$SNAPSHOT/prefs/state.env" prefs_state)" = absent ]; then
+        [ "$result" = 2 ]; return
+    fi
+    [ "$result" = 0 ] || return 1
+    current=$(printf '%s\n' "$current" | /usr/bin/plutil -convert xml1 -o - -) || return 1
+    saved=$(plist_xml "$SNAPSHOT/prefs/$CMUX_BUNDLE_ID.plist") || return 1
+    [ "$current" = "$saved" ]
+}
 path_bytes() {
     /usr/bin/perl -MFile::Find -e '
         my $n=0; find({no_chdir=>1,wanted=>sub {my @s=lstat($_); $n+=$s[7] if -f _}},shift);
@@ -524,6 +555,7 @@ snapshot_root_matches() {
 }
 snapshot_prefs_match() {
     local target=$PREF_DOMAIN
+    if [ "$(prefs_mode)" = bundle ]; then bundle_prefs_match; return; fi
     if [ -f "$SNAPSHOT/prefs/target.path" ]; then
         same_fingerprint "$PREF_DOMAIN" "$SNAPSHOT/prefs/link.fingerprint" || return 1
         target=$(cat "$SNAPSHOT/prefs/target.path") || return 1
@@ -531,7 +563,8 @@ snapshot_prefs_match() {
     same_fingerprint "$target" "$SNAPSHOT/prefs/fingerprint"
 }
 snapshot_profile_attempt() {
-    local rel path policy kind bytes id=0 state target
+    local rel path policy kind bytes id=0 state target mode prefs_result
+    mode=$(prefs_mode) || return 1
     if protected_container "$PREF_DOMAIN" || protected_container "$ICON_DIR"; then
         die 6 'Preferences or icon directory resolves into a protected container; refusing snapshot.'
     fi
@@ -565,15 +598,27 @@ snapshot_profile_attempt() {
                 printf '%s\t%s\t%s\t%s\n' "$path" "$kind" "$bytes" "$([ "$state" = present ] && echo y || echo n)" >> "$SNAPSHOT/inventory.tsv" || return 1
                 ;;
             prefs)
-                kv prefs_state "$state" > "$SNAPSHOT/prefs/state.env" || return 1
-                target=$path
-                if [ -L "$path" ] && [ -e "$path" ]; then
-                    target=$(resolved_path "$path") || return 1
-                    valid_path "$target"
-                    snapshot_verified_copy "$path" "$SNAPSHOT/prefs/link" "$SNAPSHOT/prefs/link.fingerprint" || return 1
-                    printf '%s\n' "$target" > "$SNAPSHOT/prefs/target.path" || return 1
+                if [ "$mode" = bundle ]; then
+                    prefs_result=0
+                    export_bundle_prefs "$SNAPSHOT/prefs/$CMUX_BUNDLE_ID.plist" || prefs_result=$?
+                    case "$prefs_result" in
+                        0) state=present ;;
+                        2) state=absent ;;
+                        *) return 1 ;;
+                    esac
+                    fingerprint "$SNAPSHOT/prefs/$CMUX_BUNDLE_ID.plist" > "$SNAPSHOT/prefs/fingerprint" || return 1
+                else
+                    target=$path
+                    if [ -L "$path" ] && [ -e "$path" ]; then
+                        target=$(resolved_path "$path") || return 1
+                        valid_path "$target"
+                        snapshot_verified_copy "$path" "$SNAPSHOT/prefs/link" "$SNAPSHOT/prefs/link.fingerprint" || return 1
+                        printf '%s\n' "$target" > "$SNAPSHOT/prefs/target.path" || return 1
+                    fi
+                    snapshot_verified_copy "$target" "$SNAPSHOT/prefs/$CMUX_BUNDLE_ID.plist" "$SNAPSHOT/prefs/fingerprint" || return 1
                 fi
-                snapshot_verified_copy "$target" "$SNAPSHOT/prefs/$CMUX_BUNDLE_ID.plist" "$SNAPSHOT/prefs/fingerprint" || return 1
+                kv prefs_state "$state" > "$SNAPSHOT/prefs/state.env" || return 1
+                kv prefs_mode "$mode" >> "$SNAPSHOT/prefs/state.env" || return 1
                 printf '%s\t%s\t%s\t%s\n' "$path" "$kind" "$bytes" "$([ "$state" = present ] && echo y || echo n)" >> "$SNAPSHOT/inventory.tsv" || return 1
                 ;;
             inventory) printf '%s\t%s\t%s\tn\n' "$path" "$kind" "$bytes" >> "$SNAPSHOT/inventory.tsv" || return 1 ;;

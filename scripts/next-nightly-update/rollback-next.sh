@@ -40,6 +40,7 @@ load_record() {
     [ -f "$SNAPSHOT/snapshot.ok" ] || die 6 'Snapshot is incomplete.'
 }
 prefs_match() {
+    if [ "$(prefs_mode)" = bundle ]; then bundle_prefs_match; return; fi
     if [ -f "$SNAPSHOT/prefs/target.path" ]; then
         same_fingerprint "$PREF_DOMAIN" "$SNAPSHOT/prefs/link.fingerprint" || return 1
     elif [ -L "$PREF_DOMAIN" ]; then
@@ -75,8 +76,8 @@ profile_matches() {
     done < "$SNAPSHOT/roots.tsv"
     [ -z "$(extra_current_roots)" ] || return 1
     prefs_match || return 1
-    for kind in bashrc script icon_dir; do
-        case "$kind" in bashrc) path=$UPD_HOME/.bashrc ;; script) path=$HOOK_PATH ;; icon_dir) path=$ICON_DIR ;; esac
+    for kind in script icon_dir; do
+        case "$kind" in script) path=$HOOK_PATH ;; icon_dir) path=$ICON_DIR ;; esac
         same_fingerprint "$path" "$SNAPSHOT/hook/$kind.fingerprint" || return 1
     done
 }
@@ -149,27 +150,31 @@ restore_path() {
     if exists "$saved"; then snapshot_copy "$saved" "$path" || return 1; fi
     same_fingerprint "$path" "$mark"
 }
+validate_restore_source() {
+    RESTORE_FROM=$BACKUP; COPY_BACKUP=0
+    # A prior partial restore may have consumed the backup by renaming it back.
+    if app_matches || [ "$FROM_VERSION" = missing ]; then return 0; fi
+    if [ ! -d "$BACKUP" ]; then
+        if [ -z "$FROM_BACKUP" ]; then
+            die 4 'Recorded backup is missing; supply --from-backup PATH (source will only be copied).'
+        fi
+        RESTORE_FROM=$FROM_BACKUP; COPY_BACKUP=1
+    fi
+    if [ "$(plist "$RESTORE_FROM" CFBundleIdentifier)" != "$CMUX_BUNDLE_ID" ] ||
+        [ "$(plist "$RESTORE_FROM" CFBundleShortVersionString)" != "$FROM_VERSION" ]; then
+        die 4 'Backup bundle id/version does not match the record.'
+    fi
+    if [ "$COPY_BACKUP" = 0 ] && [ "$(stat -f %d "$APPS_DIR")" != "$(stat -f %d "$(dirname "$RESTORE_FROM")")" ]; then
+        die 4 'Backup and app must be on the same volume.'
+    fi
+}
 restore_app() {
     local restore_ok had_current result
     log "Restoring app $FROM_VERSION."
-    RESTORE_FROM=$BACKUP; COPY_BACKUP=0
+    # Defer termination until both renames (or their compensation) finish.
+    trap 'INTERRUPTED=130' INT
+    trap 'INTERRUPTED=143' TERM HUP
     if ! app_matches; then
-        if [ "$FROM_VERSION" != missing ]; then
-            if [ ! -d "$BACKUP" ]; then
-                if [ -z "$FROM_BACKUP" ]; then
-                    log 'ERROR: recorded backup is missing; supply --from-backup PATH (source will only be copied).'
-                    return 1
-                fi
-                RESTORE_FROM=$FROM_BACKUP; COPY_BACKUP=1
-            fi
-            if [ "$(plist "$RESTORE_FROM" CFBundleIdentifier)" != "$CMUX_BUNDLE_ID" ] ||
-                [ "$(plist "$RESTORE_FROM" CFBundleShortVersionString)" != "$FROM_VERSION" ]; then
-                log 'ERROR: backup bundle id/version does not match the record.'; return 1
-            fi
-            if [ "$COPY_BACKUP" = 0 ] && [ "$(stat -f %d "$APPS_DIR")" != "$(stat -f %d "$(dirname "$RESTORE_FROM")")" ]; then
-                log 'ERROR: backup and app must be on the same volume.'; return 1
-            fi
-        fi
         had_current=0
         if exists "$APP"; then
             mv "$APP" "$DISPLACED/$CMUX_APP_NAME" || { permission_message; return 1; }
@@ -216,6 +221,21 @@ restore_prefs() {
     log 'Restoring preferences.'
     protected_entry "$PREF_DOMAIN" && return 1
     if prefs_match; then return 0; fi
+    if [ "$(prefs_mode)" = bundle ]; then
+        local result=0
+        mkdir -p "$DISPLACED/prefs" || return 1
+        export_bundle_prefs "$DISPLACED/prefs/$CMUX_BUNDLE_ID.plist" || result=$?
+        case "$result" in
+            0) /usr/bin/defaults delete "$CMUX_BUNDLE_ID" || return 1 ;;
+            2) ;; # An absent current domain needs no deletion.
+            *) return 1 ;;
+        esac
+        if [ "$(field "$SNAPSHOT/prefs/state.env" prefs_state)" = present ]; then
+            /usr/bin/defaults import "$CMUX_BUNDLE_ID" "$SNAPSHOT/prefs/$CMUX_BUNDLE_ID.plist" || return 1
+        fi
+        prefs_match
+        return
+    fi
     if [ -f "$SNAPSHOT/prefs/target.path" ]; then
         local target
         target=$(cat "$SNAPSHOT/prefs/target.path") || return 1
@@ -243,6 +263,8 @@ rollback_failure() {
 }
 load_record
 already_rolled_back
+[ -z "$FROM_BACKUP" ] || valid_path "$FROM_BACKUP"
+validate_restore_source
 PIDS=$(running_pids) || die 6 'Cannot inspect running processes; refusing rollback.'
 [ -z "$PIDS" ] || block_running 'ROLLBACK BLOCKED.' "$PIDS" "$RERUN"
 if [ "$DRY_RUN" = 1 ]; then
@@ -250,10 +272,10 @@ if [ "$DRY_RUN" = 1 ]; then
     report_next_roots_left_in_place
     exit 0
 fi
-[ -z "$FROM_BACKUP" ] || valid_path "$FROM_BACKUP"
 acquire_lock
 load_record
 already_rolled_back
+validate_restore_source
 validate_snapshot
 start_log rollback
 PIDS=$(running_pids) || die 6 'Cannot inspect running processes; refusing rollback.'
@@ -266,7 +288,14 @@ fi
 DISPLACED=$STATE/rollback-displaced/$RUNID
 mkdir -p "$DISPLACED" || die 5 'Could not create rollback displacement directory.'
 FAILURES=0
+INTERRUPTED=0
 restore_app || rollback_failure "app $APP"
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+[ "$INTERRUPTED" = 0 ] || exit "$INTERRUPTED"
+if [ "${CMUX_UPD_TEST_FAIL_AFTER_APP_RESTORE:-0}" = 1 ]; then
+    die 5 'Test-only interruption after app restore; rerun rollback to finish.'
+fi
 restore_prefs || rollback_failure "preferences $PREF_DOMAIN"
 log 'Restoring original hook.'
 restore_path "$ICON_DIR" "$SNAPSHOT/hook/icon_dir" "$SNAPSHOT/hook/icon_dir.fingerprint" "$DISPLACED/hook/icon_dir" || rollback_failure "hook $ICON_DIR"
@@ -274,7 +303,9 @@ restore_path "$ICON_DIR" "$SNAPSHOT/hook/icon_dir" "$SNAPSHOT/hook/icon_dir.fing
 case "$HOOK_PATH" in "$ICON_DIR/"*) ;; *)
     restore_path "$HOOK_PATH" "$SNAPSHOT/hook/script" "$SNAPSHOT/hook/script.fingerprint" "$DISPLACED/hook/script" || rollback_failure "hook $HOOK_PATH" ;;
 esac
-restore_path "$UPD_HOME/.bashrc" "$SNAPSHOT/hook/bashrc" "$SNAPSHOT/hook/bashrc.fingerprint" "$DISPLACED/hook/bashrc" || rollback_failure "hook rc $UPD_HOME/.bashrc"
+if ! same_fingerprint "$UPD_HOME/.bashrc" "$SNAPSHOT/hook/bashrc.fingerprint"; then
+    log 'The current .bashrc differs from the snapshot; leaving your changes in place.'
+fi
 while IFS=$'\t' read -r ID _ROOT_STATE REL; do
     [ "$(root_policy "$REL")" = snapshot ] || continue
     log "Restoring profile root: $REL"

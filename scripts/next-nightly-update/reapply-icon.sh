@@ -3,9 +3,14 @@ set -eu
 set -o pipefail
 UPD_PACKAGE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # A drop-in hook can live anywhere; its runtime is retained with the icon data.
-if [ ! -f "$UPD_PACKAGE_DIR/lib/common.sh" ]; then
+own_runtime() {
+    [ -f "$1/lib/common.sh" ] && [ -f "$1/manifest.env" ] &&
+        grep -q '^CMUX_NEXT_DMG_SHA256=' "$1/manifest.env" 2>/dev/null
+}
+if ! own_runtime "$UPD_PACKAGE_DIR"; then
     UPD_PACKAGE_DIR=${CMUX_UPD_ICON_DIR:-${CMUX_UPD_HOME:-$HOME}/Library/Application Support/cmux-spike-icon}/.next-nightly-update
 fi
+own_runtime "$UPD_PACKAGE_DIR" || exit 0
 # shellcheck source=lib/common.sh
 . "$UPD_PACKAGE_DIR/lib/common.sh"
 FORCE=0; CHECK=0; REFRESH_DOCK=0
@@ -70,7 +75,14 @@ if applied; then
 fi
 # Only a pending patch needs launch approval. --force bypasses debounce only.
 if ! main_process_launch_approved "$APP" 2>/dev/null; then
-    icon_log "deferred: $APP main process not running from the current bundle (Gatekeeper first-launch safety)" 2>/dev/null || :
+    # The log itself rate-limits repeated deferrals; a no-op must not write stamps.
+    DEFER_ID=$(stat -f '%d:%i' "$APP/Contents/MacOS/cmux" 2>/dev/null || :)
+    DEFER_MESSAGE="deferred: $APP main process not running from the current bundle (Gatekeeper first-launch safety) [bundle=$DEFER_ID]"
+    LAST_LOG=$(tail -n 1 "$ICON_DIR/reapply.log" 2>/dev/null || :)
+    if [[ "$LAST_LOG" != *" $DEFER_MESSAGE" ]] ||
+        [ -z "$(find "$ICON_DIR/reapply.log" -mmin -60 -print 2>/dev/null)" ]; then
+        icon_log "$DEFER_MESSAGE" 2>/dev/null || :
+    fi
     exit 0
 fi
 # Failed attempts are debounced too; App Management can deny the bundle write.

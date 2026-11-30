@@ -80,11 +80,21 @@ It never detaches another mount to resolve this error.
 
 `--no-icon` is a compatibility no-op: installation always leaves the staged and
 installed bundle pristine. The already-installed NEXT path still calls the icon
-tool, which defers until the current main process is running. Recovery data is
-prepared before the swap; hook upgrade and backup unregistration run only after
-the swap succeeds. A failed swap leaves the hook, debounce stamp and HOME intact. If no icon exists in
+tool, which defers until the current main process is running. A deferred rerun
+exits 0 without new snapshots, backups or stamp changes; only logs may change.
+Recovery data is prepared before the swap; hook upgrade and backup unregistration
+run only after the swap succeeds. A failed swap leaves the hook, debounce stamp and HOME intact. If no icon exists in
 the icon directory or package, installation warns and keeps the stock icon.
 A differing existing icon is preserved; reapply refuses to use it.
+
+Before installing, the tool checks every run record. If a run has no completion
+or rollback marker, its backup still exists, and the installed app is missing or
+NEXT, installation exits 6 and prints the exact `rollback-next.sh --run-id ID`
+command to recover that run. This check also precedes the already-installed path.
+`--status` lists every recorded run as completed, rolled back or interrupted.
+After taking a snapshot, installation checks for running processes again before
+the swap and hook upgrade. If a process started during the snapshot, it exits 75
+with the app and hook untouched.
 
 ## Rollback
 
@@ -105,7 +115,9 @@ source explicitly:
 
 Replace the example run id and backup directory with the values reported by
 `--status`. The external source must have the recorded old bundle id/version;
-it is copied with ditto, never moved or modified. Pre-existing backups are only
+an invalid source exits 4 before any writes or displacement. Validation also
+applies to the recorded backup. The external source is copied with ditto, never
+moved or modified. Pre-existing backups are only
 listed in the install summary and state file. A rollback displaces the current
 app and changed data into `STATE/rollback-displaced/<runid>/`. Snapshot copies
 remain intact. Data created since the snapshot is preserved in that displaced
@@ -120,6 +132,12 @@ Rollback attempts the app, preferences, hook and then every profile root in
 that order. A failed step does not prevent the remaining steps from running.
 The summary lists failures, returns exit 5 and leaves the run incomplete; fix
 the reported permission or filesystem issue and rerun to finish the restore.
+If interrupted after restoring the app, rerunning recognizes the restored app
+and finishes the remaining steps without needing the consumed backup.
+Both installation and rollback defer INT/TERM across their two app renames;
+rollback exits with the deferred signal status once the app restore step finishes.
+Rollback never restores `.bashrc`: the installer does not edit it. If it differs
+from the snapshot, rollback reports the difference and keeps the current file.
 
 A `--from-backup` copy has a new file identity. If its non-strict
 `codesign --verify --deep` fails, rollback prints a warning: macOS 26.1 Gatekeeper
@@ -188,19 +206,28 @@ are never snapshotted or restored, and rollback lists those left in place:
 - `Library/Logs/cmux-next`
 - `Library/Logs/com.cmuxterm.app.nightly`
 
-Preferences use the file at
-`HOME/Library/Preferences/com.cmuxterm.app.nightly.plist` directly. The snapshot
-copies its bytes and metadata. A symlinked plist gets an independent target
+The pure `prefs_mode` selector returns `bundle` when `CMUX_UPD_HOME` is unset or
+equals the account's real home from its passwd entry, and `file` for a synthetic
+home. It never evaluates shell input. In bundle mode, the snapshot uses
+`defaults export com.cmuxterm.app.nightly <file>`. Rollback exports the current
+domain into the displaced directory, runs `defaults delete com.cmuxterm.app.nightly`
+followed by `defaults import com.cmuxterm.app.nightly <snapshot>`, then verifies
+`defaults export com.cmuxterm.app.nightly -` against the snapshot after normalizing
+both with `plutil`. An absent snapshot removes the domain; an absent current
+domain needs no deletion. Export errors other than a missing domain fail the step.
+
+Synthetic homes use
+`HOME/Library/Preferences/com.cmuxterm.app.nightly.plist` directly; all integration
+tests use this mode and never access a real defaults domain. The snapshot copies
+its bytes and metadata. A symlinked plist gets an independent target
 copy plus the original link; rollback restores the target in place and keeps
 the link. When ordinary file preferences
 differ, rollback copies the current plist with `cp -p` into the displaced
 directory, unlinks the current plist, then restores the snapshot with `cp -p`.
 An absent snapshot leaves the current path absent; an absent current file needs
 no displacement. Comparison uses `plutil -convert xml1 -o -` on each file,
-so binary and XML encodings of the same values compare equally. This is an
-accepted deviation from the original spec's `defaults export/delete/import`:
-no operation depends on defaults exit status or cfprefsd's cached domains,
-including with a synthetic HOME. Discovery inventories directly named cmux entries (case
+so binary and XML encodings of the same values compare equally.
+Discovery inventories directly named cmux entries (case
 insensitive) under Application Support, Preferences, Caches, HTTPStorages,
 WebKit, Saved Application State, Containers, Group Containers, Logs and
 LaunchAgents, plus `~/.cmux*`, `~/.config/cmux` and names starting with `cmux`
@@ -214,8 +241,9 @@ inventory only. Stable
 `com.cmuxterm.app` data is inventoried and never changed. The shared `cmux` and
 `.config/cmux` roots are explicitly included by the migration contract.
 
-The snapshot preserves `.bashrc`, the referenced `reapply*.sh` script and the
-whole icon directory. The rc parser accepts double-quoted `$HOME/...` and
+The snapshot keeps `.bashrc` for comparison only, plus the referenced
+`reapply*.sh` script and whole icon directory for restoration.
+The rc parser accepts double-quoted `$HOME/...` and
 `${HOME}/...` paths, leading `~/` with backslash-escaped spaces, and absolute
 paths (including `/Users/NAME/...`) with quotes or backslash-escaped spaces.
 Calls can use a test-and-run guard, `bash`, `source` or `.`, followed by arguments,
@@ -234,7 +262,10 @@ The installer does not edit shell rc files. If no hook is found, it installs
 by an unrelated script, it uses `ICON_DIR/reapply-icon.sh`, or refuses if that
 name is occupied too. The replacement resolves
 its library and manifest from `ICON_DIR/.next-nightly-update/`, so removing the
-original package does not break it.
+original package does not break it. Before sourcing a library, it requires an
+adjacent `manifest.env` containing `CMUX_NEXT_DMG_SHA256`. An unrelated sibling
+library is skipped in favor of the retained runtime; if neither runtime qualifies,
+the hook exits 0 quietly without sourcing either.
 
 ## Icon behavior and signatures
 
@@ -271,15 +302,20 @@ Changes to the running executable's timestamps, modes or xattrs do not revoke
 approval while its identity remains the same. There
 is no environment override for this check.
 
-Without that proof, the tool exits 0 and appends one line to
-`ICON_DIR/reapply.log`:
+Without that proof, the tool exits 0. It logs the following line to
+`ICON_DIR/reapply.log`, including the executable's device and inode. If the last
+log entry is the same deferral and the log is less than an hour old, it leaves
+the log unchanged:
 
 ```text
-deferred: <app> main process not running from the current bundle (Gatekeeper first-launch safety)
+deferred: <app> main process not running from the current bundle (Gatekeeper first-launch safety) [bundle=<device>:<inode>]
 ```
 
-Deferral changes neither the bundle nor the debounce stamp, even with `--force`
-or `--refresh-dock`, and never refreshes the Dock. `--check` writes nothing and
+Deferral writes only this log entry when needed. It leaves all other files,
+including existing `.last-check` and `.last-deferred` stamps, unchanged, even
+with `--force` or `--refresh-dock`, and never refreshes the Dock. A fresh
+`.last-check` stamp ends an ordinary hook invocation before any PlistBuddy, ps or lsof work and
+without writes. `--check` writes nothing and
 prints `generation=… method=… applied=yes|no launch_approved=yes|no`; it exits 0
 only if the icon is applied. `launch_approved` describes the current process
 proof, not a persistent Gatekeeper approval record. A patched app that has quit
@@ -384,9 +420,9 @@ live or ambiguous owners are refused. Failure to inspect processes fails closed.
 | 0 | Success, dry run, status or already complete |
 | 2 | Usage error |
 | 3 | Artifact verification/download/free-space failure |
-| 4 | App verification/staging failure |
+| 4 | App verification/staging failure, including an invalid rollback backup before any writes |
 | 5 | Swap/permission failure or incomplete rollback; see the failure summary and preserved data |
-| 6 | Unexpected state, incomplete snapshot or lock conflict |
+| 6 | Unexpected state, interrupted install needing rollback, incomplete snapshot or lock conflict |
 | 75 | App/background host running; quit fully including terminal sessions and rerun |
 
 | Exit | Icon tool |
@@ -485,31 +521,32 @@ check, not permission to use the package on live data.
 the two app renames, exercises restoring the old app, and returns 5. Never set it
 for a normal installation.
 
+`CMUX_UPD_TEST_FAIL_AFTER_APP_RESTORE=1` is **test-only**: rollback exits 5 after
+the app step, before restoring preferences, hook or profile and without recording
+completion. Unset it and rerun rollback to finish.
+
+`CMUX_UPD_TEST_HOLD_AFTER_SNAPSHOT=<absolute file path>` is **test-only**: after
+publishing `snapshot.ok`, installation polls for that file for up to 20 seconds,
+then repeats the running-process check before swapping or upgrading the hook.
+The regression suite starts a process during this hold and releases it by creating
+the file. Leave both test controls unset for normal use.
+
 ## Validation on this checkout
 
-Round 7c repairs the round 7b timestamp-copy regressions (T5, T7, T11, T25,
-T38, T39), interrupted icon temporary-file creation (T9, T10, T37), and T22's
-process fixture. T18 now distinguishes parsing from eligible-hook discovery.
-Group 2 (T26–T28, T32–T34, T36) is unchanged. No commits were made.
+Round 7d addresses T7, T26–T28, T32–T34 and T36 in the shipped scripts.
+The regression tests are unchanged, and no commits were made.
 
-The supervisor runs the DMG and real process/mapping suite. This editing sandbox
-cannot attach DMGs or inspect host processes; it does not establish those cases
-as passing. Focused checks cover pax timestamp preservation, IPC exclusion,
-hook parsing, mocked process identity and timeout handling, and atomic icon
-replacement across two copies of a bundle. The icon reproduction uses a test
-sleep executable and a stubbed approval predicate, and exposed `mktemp` returning
-EINTR on the second bundle before the fix. The same reproduction passes after
-retrying EINTR. Original resource descriptors retain their old bytes.
+Bash 3.2 syntax, ShellCheck, the helper checks and T19/T28/T35/T36 pass.
+The hook-order and rollback-trap static guards pass. Temporary fixtures with
+process inspection stubbed in a private package copy verify invalid-backup
+rejection before writes, interrupted-install refusal and status history,
+partial-rollback resume, preservation of edited `.bashrc`, the debounce fast
+path and deferral log rate limiting.
 
-Bash 3.2 syntax, ShellCheck, the no-CLT scanner, helper checks and T18 pass.
-The default repository preflight attempts to parse Swift in supervisor-generated
-DMG fixtures and fails on their interpreted sidebar files; no Swift source changed.
-Scoped verification with `--affected HEAD --swift-stdin0` and empty stdin passes
-all 16 executed checks. The failed-swap reproduction preserves HOME exactly, and
-symlink target metadata survives partial rollback, retry and `--force`.
-Localization review covers the English CLI messages and README; these standalone
-tools have no translated catalogs. The audit found no changed keys and no parity
-errors in 11 catalogs.
+The supervisor runs the DMG and real process/mapping suite. Those integration
+cases are not claimed as passing here. Localization review covers the English
+CLI messages and README; these standalone tools have no translated catalogs.
+The audit found no changed keys and no parity errors in 11 catalogs.
 
 The macOS 26.1 Gatekeeper/launch/Sparkle/Dock observations above are supplied VM
 evidence, not live-app tests run by this editing agent. No real cmux app, Dock,
