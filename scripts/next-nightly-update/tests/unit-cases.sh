@@ -22,7 +22,7 @@ with open(sys.argv[1], 'wb') as stream:
 PY
     printf 'AppIcon-Nightly\n' > "$APP/Contents/Resources/Assets.car"
     printf stock > "$APP/Contents/Resources/AppIcon-Nightly.icns"
-    printf 'dummy main executable fixture\n' > "$APP/Contents/MacOS/cmux"
+    prepare_sleep "$APP/Contents/MacOS/cmux"
     export CMUX_UPD_DOCK_CACHE=$CASE_DIR/fake-dock.iconcache
     export CMUX_UPD_KILLALL_DOCK_CMD=$CASE_DIR/fake-restart
     cat > "$CMUX_UPD_KILLALL_DOCK_CMD" <<'SH'
@@ -41,6 +41,10 @@ SH
     assert test -f "$CMUX_UPD_DOCK_CACHE"
     assert test ! -e "$CMUX_UPD_DOCK_CACHE.calls"
     start_dummy "$APP/Contents/MacOS/cmux"
+    assert_icon_state no no
+    assert_deferred --force
+    stop_dummy
+    start_bundle_process
     assert_icon_state no yes
     expect 0 reapply --force
     expect 0 reapply --check
@@ -54,20 +58,19 @@ SH
     assert test "$(wc -l < "$CMUX_UPD_DOCK_CACHE.calls" | tr -d ' ')" = 1
     # A stock update needs a new main process before even an explicit refresh.
     printf cached > "$CMUX_UPD_DOCK_CACHE"
-    local old_process_time
-    old_process_time=$(date +%s)
-    sleep 2
+    local old_inode
+    old_inode=$(stat -f %i "$APP/Contents/MacOS/cmux")
     mv "$APP" "$CASE_DIR/patched.app"
     clone_app "$CASE_DIR/patched.app" "$APP"
     printf 'AppIcon-Nightly\n' > "$APP/Contents/Resources/Assets.car"
     printf stock > "$APP/Contents/Resources/AppIcon-Nightly.icns"
-    assert test "$(stat -f %c "$APP/Contents/MacOS/cmux")" -gt "$old_process_time"
+    assert test "$(stat -f %i "$APP/Contents/MacOS/cmux")" != "$old_inode"
     assert_icon_state no no
     assert_deferred --refresh-dock
     assert test -f "$CMUX_UPD_DOCK_CACHE"
     assert test "$(wc -l < "$CMUX_UPD_DOCK_CACHE.calls" | tr -d ' ')" = 1
     stop_dummy
-    start_dummy "$APP/Contents/MacOS/cmux"
+    start_bundle_process
     expect 0 reapply --refresh-dock
     expect 0 reapply --check
     assert test ! -e "$CMUX_UPD_DOCK_CACHE"
@@ -97,7 +100,7 @@ T18() {
     . "$PACKAGE_DIR/lib/common.sh"
     expected=$CMUX_UPD_HOME/Library/Application\ Support/cmux-spike-icon/reapply.sh
     mkdir -p "$(dirname "$expected")"
-    touch "$expected"
+    cp "$PACKAGE_DIR/reapply-icon.sh" "$expected"
     # Exercise every path spelling with every invocation wrapper and trailer.
     # All variables in these lines are deliberately literal .bashrc input.
     # shellcheck disable=SC2016,SC2088
@@ -123,7 +126,7 @@ T18() {
     missing=$CMUX_UPD_HOME/missing/reapply.sh
     first=$CMUX_UPD_HOME/first/reapply.sh
     mkdir -p "$(dirname "$first")"
-    touch "$first"
+    cp "$PACKAGE_DIR/reapply-icon.sh" "$first"
     printf '  # "%s"\n"%s"\nbash "%s" --force\n"%s"\n' \
         "$ICON_DIR/reapply.sh" "$missing" "$first" "$ICON_DIR/reapply.sh" > "$CMUX_UPD_HOME/.bashrc"
     assert test "$(find_hook)" = "$first"

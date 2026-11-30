@@ -12,6 +12,8 @@ CMUX_TEST_DMG=${CMUX_TEST_DMG:-/Users/max/cmux-next-extensions-update/artifacts/
 CMUX_TEST_ICNS=${CMUX_TEST_ICNS:-/Users/max/cmux-update-inputs/20261130/cmux-spike.icns}
 CMUX_TEST_HOOK=${CMUX_TEST_HOOK:-/Users/max/cmux-update-inputs/20261130/reapply.sh}
 export CMUX_TEST_OLD_APP CMUX_TEST_DMG CMUX_TEST_ICNS CMUX_TEST_HOOK
+# Retain only for the pure prefs_mode selector test; no real domain operations.
+export CMUX_TEST_REAL_HOME=${CMUX_TEST_REAL_HOME:-$HOME}
 
 assert() { if ! "$@"; then echo "ASSERTION FAILED: $*" >&2; return 1; fi; }
 expect() {
@@ -59,16 +61,9 @@ assert_inventory_snapshot() {
     done < <(inventory_test_roots)
 }
 start_dummy() {
-    /bin/bash -c 'exec -a "$1" /bin/sleep 600' _ "$1" &
+    /bin/bash -c 'exec -a "$1" /bin/sleep 600' _ "$1" </dev/null >/dev/null 2>&1 &
     DUMMY_PID=$!
-    local attempt=0
-    while [ "$attempt" -lt 100 ]; do
-        if [ "$(running_pids)" = "$DUMMY_PID" ]; then return 0; fi
-        kill -0 "$DUMMY_PID" 2>/dev/null || return 1
-        sleep 0.1; attempt=$((attempt + 1))
-    done
-    echo "Dummy pid $DUMMY_PID was not detected: $1" >&2
-    return 1
+    wait_for_argv "$1"
 }
 stop_dummy() {
     kill "$DUMMY_PID"
@@ -76,12 +71,18 @@ stop_dummy() {
     DUMMY_PID=
 }
 cleanup_case() {
-    local rc=$?
+    local rc=$? pid pids
     trap - EXIT
-    if [ -n "$DUMMY_PID" ]; then kill "$DUMMY_PID" 2>/dev/null || :; wait "$DUMMY_PID" 2>/dev/null || :; fi
-    if [ -n "$SERVER_PID" ]; then kill "$SERVER_PID" 2>/dev/null || :; wait "$SERVER_PID" 2>/dev/null || :; fi
-    if [ -n "$TEST_MOUNT" ]; then /usr/bin/hdiutil detach "$TEST_MOUNT" >/dev/null 2>&1 || :; fi
-    chmod u+w "$APPS_DIR" 2>/dev/null || :
+    trap '' INT TERM HUP
+    # Use this shell's job table, not process-name matching or reset/stale PID
+    # variables. This includes DUMMY_PID, SERVER_PID and JOB_PID across setups.
+    pids=$(jobs -p)
+    for pid in $pids; do kill -TERM "$pid" 2>/dev/null || :; done
+    # The outer supervisor bounds this wait and kills stubborn descendants.
+    for pid in $pids; do wait "$pid" 2>/dev/null || :; done
+    if [ -n "${NONWRITABLE_DIR:-}" ]; then chmod u+w "$NONWRITABLE_DIR" 2>/dev/null || :; fi
+    if [ -n "${TEST_MOUNT:-}" ]; then /usr/bin/hdiutil detach "$TEST_MOUNT" </dev/null >/dev/null 2>&1 || :; fi
+    if [ -n "${APPS_DIR:-}" ]; then chmod u+w "$APPS_DIR" 2>/dev/null || :; fi
     exit "$rc"
 }
 setup_unit_case() {
@@ -94,11 +95,11 @@ setup_unit_case() {
     export TMPDIR=$CASE_DIR/tmp CFFIXED_USER_HOME=$HOME
     mkdir -p "$HOME" "$CMUX_UPD_APPS_DIR" "$CMUX_UPD_STATE_DIR" "$CMUX_UPD_ICON_DIR" "$TMPDIR"
     unset CMUX_UPD_TEST_FAIL_AFTER_BACKUP CMUX_UPD_DMG_URL CMUX_UPD_DOCK_CACHE CMUX_UPD_KILLALL_DOCK_CMD
+    unset CMUX_UPD_TEST_FAIL_AFTER_APP_RESTORE CMUX_UPD_TEST_HOLD_AFTER_SNAPSHOT CMUX_UPD_LSREGISTER
     UPD_PACKAGE_DIR=$PACKAGE_DIR
     # shellcheck source=../lib/common.sh
     . "$PACKAGE_DIR/lib/common.sh"
-    DUMMY_PID=; SERVER_PID=; TEST_MOUNT=
-    trap cleanup_case EXIT
+    DUMMY_PID=; SERVER_PID=; TEST_MOUNT=; JOB_PID=; NONWRITABLE_DIR=
 }
 setup_case() {
     setup_unit_case "$1"
@@ -150,7 +151,7 @@ assert_icon_state() {
     assert grep -Fq "applied=$expected_applied launch_approved=$expected_launch" "$CASE_DIR/command.out"
 }
 assert_deferred() {
-    local lines=0
+    local lines=0 after_lines
     if [ -f "$ICON_DIR/reapply.log" ]; then lines=$(wc -l < "$ICON_DIR/reapply.log"); fi
     inspect "$APP" > "$CASE_DIR/deferred.app.before"
     inspect "$ICON_DIR/.last-check" > "$CASE_DIR/deferred.stamp.before"
@@ -160,12 +161,16 @@ assert_deferred() {
     inspect "$ICON_DIR/.last-check" > "$CASE_DIR/deferred.stamp.after"
     cmp "$CASE_DIR/deferred.app.before" "$CASE_DIR/deferred.app.after"
     cmp "$CASE_DIR/deferred.stamp.before" "$CASE_DIR/deferred.stamp.after"
-    assert test "$(wc -l < "$ICON_DIR/reapply.log")" -eq "$((lines + 1))"
+    after_lines=$(wc -l < "$ICON_DIR/reapply.log")
+    # T26 proves consecutive deferrals are rate limited; callers need not log again.
+    assert test "$after_lines" -ge 1
+    assert test "$after_lines" -ge "$lines"
+    assert test "$after_lines" -le "$((lines + 1))"
     tail -1 "$ICON_DIR/reapply.log" | grep -Fq "deferred: $APP main process not running from the current bundle (Gatekeeper first-launch safety)"
 }
 assert_patched_signature() {
     local receipt=$CASE_DIR/patched-signature.env
-    record_signature "$APP" patched_ > "$receipt"
+    record_signature "${1:-$APP}" patched_ > "$receipt"
     assert test "$(field "$receipt" patched_strict_codesign_status)" != 0
     assert test "$(field "$receipt" patched_codesign_status)" != 0
     assert grep -Eiq 'patched_strict_codesign_text=.*(sealed resource|modified|invalid)' "$receipt"
@@ -217,22 +222,6 @@ pristine_next() {
     /usr/bin/hdiutil detach "$TEST_MOUNT" >/dev/null
     rmdir "$TEST_MOUNT"; TEST_MOUNT=
 }
-start_server() {
-    mkdir -p "$CASE_DIR/server"
-    ln -s "$CMUX_TEST_DMG" "$CASE_DIR/server/$CMUX_NEXT_DMG_NAME"
-    python3 -I -m http.server --bind 127.0.0.1 --directory "$CASE_DIR/server" 0 > "$CASE_DIR/server.log" 2>&1 &
-    SERVER_PID=$!
-    # Python's stdout is buffered when redirected, so discover the listener via lsof.
-    local attempt=0 port=
-    while [ "$attempt" -lt 100 ]; do
-        port=$(/usr/sbin/lsof -nP -a -p "$SERVER_PID" -iTCP -sTCP:LISTEN -Fn 2>/dev/null | sed -n 's/^n127\.0\.0\.1://p' || :)
-        [ -z "$port" ] || break
-        kill -0 "$SERVER_PID" 2>/dev/null || { cat "$CASE_DIR/server.log"; return 1; }
-        sleep 0.1; attempt=$((attempt + 1))
-    done
-    [ -n "$port" ] || { cat "$CASE_DIR/server.log"; echo 'No HTTP listener'; return 1; }
-    export CMUX_UPD_DMG_URL=http://127.0.0.1:$port/$CMUX_NEXT_DMG_NAME
-}
 T1() {
     inspect "$SB" > "$CASE_DIR/before"
     expect 0 install --dry-run
@@ -245,7 +234,7 @@ T1() {
     inspect "$SB" > "$CASE_DIR/after"; cmp "$CASE_DIR/before" "$CASE_DIR/after"
 }
 T2() {
-    start_server
+    start_server range
     mkdir -p "$STATE/downloads"
     dd if="$CMUX_TEST_DMG" of="$STATE/downloads/$CMUX_NEXT_DMG_NAME.part" bs=1048576 count=40 2>/dev/null
     expect 0 /bin/bash "$PACKAGE_DIR/install-next.sh"
@@ -253,6 +242,7 @@ T2() {
     assert test ! -f "$STATE/downloads/$CMUX_NEXT_DMG_NAME.part"
     assert test "$(generation "$APP")" = next
     assert grep -q 'Downloading/resuming' "$CASE_DIR/command.out"
+    assert_download_receipt range
 }
 T3() {
     cp -c "$CMUX_TEST_DMG" "$CASE_DIR/bad.dmg"
@@ -322,10 +312,11 @@ T5() {
     # Execute the installed hook from another cwd to prove it is self-contained.
     (cd "$CASE_DIR"; expect 1 /bin/bash "$ICON_DIR/reapply.sh" --check)
     assert grep -Fq 'applied=no launch_approved=no' "$CASE_DIR/command.out"
-    start_dummy "$APP/Contents/MacOS/cmux"
+    approval_app "$APP"
+    start_bundle_process
     (cd "$CASE_DIR"; expect 0 /bin/bash "$ICON_DIR/reapply.sh" --force)
     assert_icon_state yes yes
-    inspect --expect-next-patch "$CASE_DIR/pristine.app" "$APP" "$ICNS"
+    inspect --expect-next-patch "$APPROVAL_BASELINE" "$APP" "$ICNS"
     stop_dummy
 }
 T6() {
@@ -337,7 +328,8 @@ T6() {
     cmp "$CASE_DIR/before" "$CASE_DIR/after"
     assert_pristine_install
     # The already-installed path still calls reapply, even with the no-op alias.
-    start_dummy "$APP/Contents/MacOS/cmux"
+    approval_app "$APP"
+    start_bundle_process
     expect 0 install --no-icon
     assert_icon_state yes yes
     inspect "$SB" --ignore-logs > "$CASE_DIR/before"
@@ -385,6 +377,7 @@ path.write_bytes(plistlib.dumps(prefs, fmt=plistlib.FMT_BINARY))
 PY
     cp -p "$PREF_DOMAIN" "$CASE_DIR/prefs.changed"
     echo '# user added a line' >> "$HOME/.bashrc"
+    cp -p "$HOME/.bashrc" "$CASE_DIR/bashrc.changed"
     expect 0 rollback
     assert grep -q 'Inventory-only NEXT roots left in place' "$CASE_DIR/command.out"
     while IFS= read -r REL; do
@@ -405,10 +398,10 @@ PY
     inspect_inventory_roots > "$CASE_DIR/inventory.after-rollback"
     cmp "$CASE_DIR/inventory.before-rollback" "$CASE_DIR/inventory.after-rollback"
     cmp "$CMUX_TEST_HOOK" "$ICON_DIR/reapply.sh"
-    cmp "$CASE_DIR/profile-before/.bashrc" "$HOME/.bashrc"
+    cmp "$CASE_DIR/bashrc.changed" "$HOME/.bashrc"
     inspect --equal-plists "$CASE_DIR/profile-before/$PREF_REL" "$SNAP/prefs/$CMUX_BUNDLE_ID.plist"
     inspect --equal-plists "$SNAP/prefs/$CMUX_BUNDLE_ID.plist" "$PREF_DOMAIN"
-    assert test ! -e "$HOME/Library/Containers/new.cmux.nightly"
+    assert test -f "$HOME/Library/Containers/new.cmux.nightly/marker"
     DIS=$(find "$STATE/rollback-displaced" -mindepth 1 -maxdepth 1 -type d)
     assert grep -q 'NEXT data' "$DIS/profile/.config/cmux/marker"
     assert test -L "$DIS/profile/.config/cmux/marker"
@@ -416,7 +409,7 @@ PY
     assert test -L "$DIS/profile/Library/Application Support/cmux/sessions"
     assert test "$(readlink "$DIS/profile/Library/Application Support/cmux/sessions")" = "$HOME/Library/Application Support/cmux-next/migrated-sessions"
     assert test -f "$DIS/profile/Library/WebKit/com.cmuxterm.app.nightly/marker"
-    assert test -f "$DIS/profile/Library/Containers/new.cmux.nightly/marker"
+    assert test ! -e "$DIS/profile/Library/Containers"
     assert test -f "$DIS/prefs/$CMUX_BUNDLE_ID.plist"
     inspect --equal-plists "$CASE_DIR/prefs.changed" "$DIS/prefs/$CMUX_BUNDLE_ID.plist"
     assert test -d "$DIS/$CMUX_APP_NAME"
@@ -445,13 +438,11 @@ T8() {
 }
 T9() {
     pristine_next
-    mv "$APP" "$CASE_DIR/old.app"
-    clone_app "$CASE_DIR/pristine.app" "$APP"
+    approval_app "$CASE_DIR/pristine.app"
     assert_icon_state no no
     assert_deferred
     assert_deferred --force
     assert test ! -e "$ICON_DIR/.last-check"
-    # An existing stamp must stay byte-for-byte and timestamp-identical too.
     printf 'existing stamp\n' > "$ICON_DIR/.last-check"
     touch -t 202001020304 "$ICON_DIR/.last-check"
     assert_deferred --force
@@ -463,62 +454,73 @@ T9() {
     assert_icon_state no no
     assert_deferred --force
     stop_dummy
-
+    # A spoofed argv[0] is not proof that this bundle passed first launch.
     start_dummy "$APP/Contents/MacOS/cmux"
+    assert_icon_state no no
+    assert_deferred --force
+    stop_dummy
+    start_bundle_process
     assert_icon_state no yes
     expect 0 reapply --force
     assert_icon_state yes yes
-    inspect --expect-next-patch "$CASE_DIR/pristine.app" "$APP" "$ICNS"
-    assert_patched_signature
+    inspect --expect-next-patch "$APPROVAL_BASELINE" "$APP" "$ICNS"
+    # The approval fixture has a test executable; verify the actual resource
+    # patch on a separate pristine clone with its original signed main binary.
+    clone_app "$CASE_DIR/pristine.app" "$CASE_DIR/signature-patched.app"
+    cp -p "$APP/Contents/Resources/Assets.car" "$CASE_DIR/signature-patched.app/Contents/Resources/Assets.car"
+    cp -p "$APP/Contents/Resources/AppIcon-Nightly.icns" "$CASE_DIR/signature-patched.app/Contents/Resources/AppIcon-Nightly.icns"
+    assert_patched_signature "$CASE_DIR/signature-patched.app"
     inspect "$SB" > "$CASE_DIR/before"
     expect 0 reapply
     expect 0 reapply --force
     inspect "$SB" > "$CASE_DIR/after"; cmp "$CASE_DIR/before" "$CASE_DIR/after"
-    # The independent oracle also rejects temporary resource leftovers.
-    local old_process_time
-    old_process_time=$(date +%s)
-    sleep 2 # ps lstart and executable ctime have one-second resolution.
-    mv "$APP" "$CASE_DIR/icon-patched.app"; clone_app "$CASE_DIR/pristine.app" "$APP"
-    assert test "$(stat -f %c "$APP/Contents/MacOS/cmux")" -gt "$old_process_time"
+    local old_inode
+    old_inode=$(stat -f %i "$APP/Contents/MacOS/cmux")
+    mv "$APP" "$CASE_DIR/icon-patched.app"; clone_app "$APPROVAL_BASELINE" "$APP"
+    assert test "$(stat -f %i "$APP/Contents/MacOS/cmux")" != "$old_inode"
     assert_icon_state no no
-    assert_deferred
+    # An ordinary invocation is debounced; a forced invocation still defers.
+    expect 0 reapply
     assert_deferred --force
     stop_dummy
-    start_dummy "$APP/Contents/MacOS/cmux"
+    start_bundle_process
     assert_icon_state no yes
-    # The preserved fresh stamp still debounces the new process's ordinary hook.
     expect 0 reapply
     assert_icon_state no yes
     # Holding old resource descriptors tests replacement instead of truncation.
     exec 8< "$APP/Contents/Resources/Assets.car"
     exec 9< "$APP/Contents/Resources/AppIcon-Nightly.icns"
     expect 0 reapply --force
-    cmp "$CASE_DIR/pristine.app/Contents/Resources/Assets.car" /dev/fd/8
-    cmp "$CASE_DIR/pristine.app/Contents/Resources/AppIcon-Nightly.icns" /dev/fd/9
+    cmp "$APPROVAL_BASELINE/Contents/Resources/Assets.car" /dev/fd/8
+    cmp "$APPROVAL_BASELINE/Contents/Resources/AppIcon-Nightly.icns" /dev/fd/9
     exec 8<&- 9<&-
     assert_icon_state yes yes
-    inspect --expect-next-patch "$CASE_DIR/pristine.app" "$APP" "$ICNS"
+    inspect --expect-next-patch "$APPROVAL_BASELINE" "$APP" "$ICNS"
     stop_dummy
-    # --check reports applied independently of current launch approval.
     assert_icon_state yes no
     mv "$ICNS" "$CASE_DIR/icon.icns"
     expect 0 reapply --force
     assert test ! -s "$CASE_DIR/command.out"
     expect 1 reapply --check
-    mv "$APP" "$CASE_DIR/second-patched.app"; clone_app "$CASE_DIR/pristine.app" "$APP"
+    mv "$APP" "$CASE_DIR/second-patched.app"; clone_app "$APPROVAL_BASELINE" "$APP"
     echo wrong > "$ICNS"
-    start_dummy "$APP/Contents/MacOS/cmux"
+    start_bundle_process
     inspect "$APP" > "$CASE_DIR/before"
     expect 1 reapply --force
     inspect "$APP" > "$CASE_DIR/after"; cmp "$CASE_DIR/before" "$CASE_DIR/after"
     stop_dummy
 }
 T10() {
+    approval_app "$APP"
     assert_icon_state no no
     assert_deferred
     assert_deferred --force
     assert test ! -e "$ICON_DIR/.last-check"
     start_dummy "$APP/Contents/MacOS/cmux"
+    assert_icon_state no no
+    assert_deferred --force
+    stop_dummy
+    start_bundle_process
     assert_icon_state no yes
     expect 0 reapply --force
     assert_icon_state yes yes
@@ -526,21 +528,20 @@ T10() {
     inspect "$SB" > "$CASE_DIR/before"
     expect 0 reapply --force
     inspect "$SB" > "$CASE_DIR/after"; cmp "$CASE_DIR/before" "$CASE_DIR/after"
-    local old_process_time
-    old_process_time=$(date +%s)
-    sleep 2
+    local old_inode
+    old_inode=$(stat -f %i "$APP/Contents/MacOS/cmux")
     mv "$APP" "$CASE_DIR/patched-legacy.app"
-    clone_app "$CMUX_TEST_OLD_APP" "$APP"
-    assert test "$(stat -f %c "$APP/Contents/MacOS/cmux")" -gt "$old_process_time"
+    clone_app "$APPROVAL_BASELINE" "$APP"
+    assert test "$(stat -f %i "$APP/Contents/MacOS/cmux")" != "$old_inode"
     assert_icon_state no no
     assert_deferred --force
     stop_dummy
-    start_dummy "$APP/Contents/MacOS/cmux"
+    start_bundle_process
     exec 6< "$APP/Contents/Resources/Assets.car"
     exec 7< "$APP/Contents/Resources/AppIcon-Nightly.icns"
     expect 0 reapply --force
-    cmp "$CMUX_TEST_OLD_APP/Contents/Resources/Assets.car" /dev/fd/6
-    cmp "$CMUX_TEST_OLD_APP/Contents/Resources/AppIcon-Nightly.icns" /dev/fd/7
+    cmp "$APPROVAL_BASELINE/Contents/Resources/Assets.car" /dev/fd/6
+    cmp "$APPROVAL_BASELINE/Contents/Resources/AppIcon-Nightly.icns" /dev/fd/7
     exec 6<&- 7<&-
     assert_icon_state yes yes
     stop_dummy
@@ -624,7 +625,7 @@ T16() {
     # A process merely mentioning either path in its arguments must not block.
     python3 -I -c 'import pathlib, sys, time; pathlib.Path(sys.argv[1]).touch(); time.sleep(600)' \
         "$CASE_DIR/mention.ready" "$APP/Contents/Resources/bin/cmux-tui" \
-        "$HOME/Library/Application Support/cmux-tui/host-exe/abc/cmux-tui-host" &
+        "$HOME/Library/Application Support/cmux-tui/host-exe/abc/cmux-tui-host" </dev/null >/dev/null 2>&1 &
     DUMMY_PID=$!
     local attempt=0
     while [ ! -f "$CASE_DIR/mention.ready" ] && [ "$attempt" -lt 100 ]; do
@@ -634,7 +635,7 @@ T16() {
     assert test -z "$(running_pids)"
     assert_icon_state no no
     assert_deferred --force
-    rm "$ICON_DIR/reapply.log"
+    rm -f "$ICON_DIR/reapply.log" "$ICON_DIR/.last-deferred"
     stop_dummy
     start_dummy "$APP/Contents/Resources/bin/cmux-tui"
     expect 75 install
@@ -690,17 +691,29 @@ PY
     assert_pristine_install
 }
 
+# shellcheck source=regression-helpers.sh
+. "$TEST_DIR/regression-helpers.sh"
+# shellcheck source=regression-cases.sh
+. "$TEST_DIR/regression-cases.sh"
 # shellcheck source=unit-cases.sh
 . "$TEST_DIR/unit-cases.sh"
 if [ "${1:-}" = --case ]; then
-    case "$2" in T17|T18|T19) setup_unit_case "$2" ;; *) setup_case "$2" ;; esac
+    # Install before setup: setup errors must take the same cleanup path.
+    trap cleanup_case EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM HUP
+    case "$2" in T17|T18|T19|T28|T35|T36) setup_unit_case "$2" ;; *) setup_case "$2" ;; esac
     "$2"
     exit 0
 fi
-if [ "$#" = 0 ]; then set -- T1 T2 T3 T4 T5 T6 T7 T8 T9 T10 T11 T12 T13 T14 T15 T16 T17 T18 T19 T20 T21; fi
+if [ "$#" = 0 ]; then set -- T1 T2 T3 T4 T5 T6 T7 T8 T9 T10 T11 T12 T13 T14 T15 T16 T17 T18 T19 T20 T21 T22 T23 T24 T25 T26 T27 T28 T29 T30 T31 T32 T33 T34 T35 T36 T37 T38 T39 T40 T41; fi
+CMUX_TEST_CASE_TIMEOUT=${CMUX_TEST_CASE_TIMEOUT:-900}
+case "$CMUX_TEST_CASE_TIMEOUT" in
+    ''|*[!0-9]*|0*) echo 'CMUX_TEST_CASE_TIMEOUT must be a positive integer (seconds)' >&2; exit 2 ;;
+esac
 NEEDS_FIXTURES=0
 for TEST in "$@"; do
-    case "$TEST" in T17|T18|T19) ;; T[1-9]|T1[0-6]|T20|T21) NEEDS_FIXTURES=1 ;; *) echo "Unknown test: $TEST"; exit 2 ;; esac
+    case "$TEST" in T17|T18|T19|T28|T35|T36) ;; T[1-9]|T1[0-6]|T2[0-79]|T3[0-47-9]|T4[01]) NEEDS_FIXTURES=1 ;; *) echo "Unknown test: $TEST"; exit 2 ;; esac
 done
 PARSE_FAILED=0
 while IFS= read -r SCRIPT; do /bin/bash -n "$SCRIPT" || PARSE_FAILED=1; done < <(find "$PACKAGE_DIR" -path '*/.work.*' -prune -o -name '*.sh' -type f -print)
@@ -724,9 +737,10 @@ export CMUX_TEST_WORK
 # Never attach, modify or detach the caller's original fixture.
 PRIVATE_DMG=$CMUX_TEST_WORK/fixture.dmg
 cleanup_suite() {
-    local rc=$?
+    local rc=$? cleanup_rc=0
     trap - EXIT
-    rm -f "$PRIVATE_DMG"
+    /usr/bin/perl "$TEST_DIR/case-timeout.pl" 30 /bin/rm -f "$PRIVATE_DMG" </dev/null || cleanup_rc=$?
+    if [ "$rc" = 0 ]; then rc=$cleanup_rc; fi
     exit "$rc"
 }
 trap cleanup_suite EXIT
@@ -737,20 +751,41 @@ if [ "$NEEDS_FIXTURES" = 1 ] && [ "$MISSING" = 0 ]; then
     export CMUX_TEST_DMG=$PRIVATE_DMG
 fi
 PASS=0; FAIL=0; SKIP=0
+RESULTS=()
 for TEST in "$@"; do
-    case "$TEST" in T17|T18|T19) ;; *)
+    case "$TEST" in T17|T18|T19|T28|T35|T36) ;; *)
         if [ "$MISSING" = 1 ]; then
-            echo "$TEST SKIP: REQUIRED FIXTURES ABSENT"; SKIP=$((SKIP + 1)); continue
+            RESULTS+=("$TEST SKIP: REQUIRED FIXTURES ABSENT")
+            echo "${RESULTS[${#RESULTS[@]}-1]}"; SKIP=$((SKIP + 1)); continue
         fi ;;
     esac
     echo "$TEST RUN"
     RESULT=0
-    /bin/bash "$TEST_DIR/run.sh" --case "$TEST" > "$CMUX_TEST_WORK/$TEST.log" 2>&1 || RESULT=$?
-    if [ "$RESULT" = 0 ]; then echo "$TEST PASS"; PASS=$((PASS + 1))
-    else echo "$TEST FAIL (exit $RESULT)"; tail -50 "$CMUX_TEST_WORK/$TEST.log"; FAIL=$((FAIL + 1)); fi
+    /usr/bin/perl "$TEST_DIR/case-timeout.pl" "$CMUX_TEST_CASE_TIMEOUT" \
+        /bin/bash "$TEST_DIR/run.sh" --case "$TEST" </dev/null > "$CMUX_TEST_WORK/$TEST.log" 2>&1 || RESULT=$?
+    # A killed shell cannot run its EXIT trap. Sweep only mounts below this
+    # case's private directory, including nested setups and installer mounts.
+    CLEANUP_RESULT=0
+    /usr/bin/perl "$TEST_DIR/case-timeout.pl" 30 \
+        python3 -I "$TEST_DIR/cleanup-case.py" "$CMUX_TEST_WORK/$TEST" \
+        </dev/null >> "$CMUX_TEST_WORK/$TEST.log" 2>&1 || CLEANUP_RESULT=$?
     # Logs survive until the full run finishes; release clone/mount scratch promptly.
-    if [ -d "$CMUX_TEST_WORK/$TEST" ]; then rm -rf "${CMUX_TEST_WORK:?}/${TEST:?}"; fi
+    # Preserve scratch if detach failed; never walk/remove a still-mounted DMG.
+    if [ "$CLEANUP_RESULT" = 0 ] && [ -d "$CMUX_TEST_WORK/$TEST" ]; then
+        /usr/bin/perl "$TEST_DIR/case-timeout.pl" 30 \
+            /bin/rm -rf "${CMUX_TEST_WORK:?}/${TEST:?}" </dev/null >> "$CMUX_TEST_WORK/$TEST.log" 2>&1 || CLEANUP_RESULT=$?
+    fi
+    if [ "$RESULT" = 0 ] && [ "$CLEANUP_RESULT" != 0 ]; then RESULT=$CLEANUP_RESULT; fi
+    if [ "$RESULT" = 0 ]; then RESULTS+=("$TEST PASS"); PASS=$((PASS + 1))
+    else
+        if [ "$RESULT" = 124 ]; then RESULTS+=("$TEST FAIL (timeout)")
+        else RESULTS+=("$TEST FAIL (exit $RESULT)"); fi
+        FAIL=$((FAIL + 1))
+    fi
+    echo "${RESULTS[${#RESULTS[@]}-1]}"
+    if [ "$RESULT" != 0 ]; then tail -50 "$CMUX_TEST_WORK/$TEST.log"; fi
 done
+printf '%s\n' "${RESULTS[@]}"
 echo "Final: $PASS PASS, $FAIL FAIL, $SKIP SKIP"
 if [ "$FAIL" != 0 ]; then echo "Failure logs: $CMUX_TEST_WORK"; exit 1; fi
-rm -rf "$CMUX_TEST_WORK"
+/usr/bin/perl "$TEST_DIR/case-timeout.pl" 30 /bin/rm -rf "$CMUX_TEST_WORK" </dev/null
