@@ -469,7 +469,7 @@ Logs are `STATE/logs/install-<runid>.log` and
 ```bash
 /bin/bash scripts/next-nightly-update/tests/run.sh
 /bin/bash scripts/next-nightly-update/tests/run.sh T1 T7 T9
-# Round 9 regressions:
+# Running detection, fingerprint and rollback-safety regressions:
 /bin/bash scripts/next-nightly-update/tests/run.sh T42 T43 T44 T45 T46 T47 T48 T49
 # Checks that need neither DMG mounts nor process listing:
 /bin/bash scripts/next-nightly-update/tests/check-helpers.sh
@@ -570,40 +570,11 @@ then repeats the running-process check before swapping or upgrading the hook.
 The regression suite starts a process during this hold and releases it by creating
 the file. Leave all test controls unset for normal use.
 
-## Validation on this checkout
+## Validation
 
-Round 9c implements T42–T49 in the shipped scripts. Round 9d updates the older
-exit-75 assertions to match each pid and executable path, and fixes the trace
-parser used by T46/T49: large multiline fingerprints are tokenized once per
-command instead of repeatedly after every line. Both installers had exited
-before the test parser stalled. T49 restores fixture permissions in its exit
-trap before waiting for child processes. No commits were made.
-
-T42 excludes outside resource/plugin mappings; T43 checks the
-pure first-name parser; T44 requires pid/path diagnostics; T45 checks large-file
-mtimes and restoration; T46 checks hook failure recovery; T47 selects the newest
-interrupted record; T48 checks discovery failure; T49 traces protected access.
-
-Run all 49 cases with `/bin/bash scripts/next-nightly-update/tests/run.sh`, or
-pass case names as shown above. Use a real Python 3 installation on PATH for
-the test harness, not the system Command Line Tools shim. Shipped scripts do
-not require Python or developer tools.
-
-Bash 3.2 syntax, ShellCheck, helper checks and T19/T28/T35/T36/T43 pass in
-round 9d. The large-trace regression has a 30-second parsing deadline and passes
-in about 3 seconds after the fix. Cleanup restores protected fixture
-permissions on success, failure and TERM. T18's test body passes directly; the
-suite's separate cleanup phase timed out once at 30 seconds, and an independent
-cleanup run passed.
-
-Round 9c's disposable fixtures also verified mtime detection/preservation, the installer swap
-segment undo, newest-record selection, discovery failure and symlinked hook
-recovery/rollback. These checks do not establish DMG or process integration.
-The localization audit found no changed translation keys and no parity errors
-in 11 catalogs; the standalone CLI messages and README have no catalogs.
-The supervisor runs the DMG and real process/mapping suite; those integration
-cases are not claimed as passing by the editing agent. Missing fixtures and
-unavailable runtime prerequisites are reported as SKIP, not PASS.
-
-The macOS 26.1 Gatekeeper/launch/Sparkle/Dock observations above are supplied VM
-evidence, not live-app tests run by this editing agent.
+End-to-end results on macOS 26.1 and the signature/updater consequences are in
+[VALIDATION.md](VALIDATION.md), next to this README in the repository
+(`scripts/next-nightly-update/` of nathan9991/cmux). The macOS 26.1 Gatekeeper,
+launch, Sparkle and Dock behaviour described above was observed in a 26.1 VM.
+The hermetic suite simulates processes and bundles; it does not replace that
+end-to-end run.
