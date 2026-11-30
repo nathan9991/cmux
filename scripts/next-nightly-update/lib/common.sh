@@ -339,8 +339,22 @@ find_hook() {
     ' "$UPD_HOME/.bashrc" "$UPD_HOME"
 }
 verify_artifact() {
-    [ -f "$1" ] && [ "$(stat -f %z "$1")" = "$CMUX_NEXT_DMG_SIZE" ] &&
-        [ "$(sha256 "$1")" = "$CMUX_NEXT_DMG_SHA256" ]
+    local actual_size actual_sha256
+    [ -f "$1" ] || { log "Artifact not found: $1"; return 1; }
+    actual_size=$(stat -f %z "$1") || return 1
+    actual_sha256=$(sha256 "$1") || return 1
+    if [ "$actual_size" != "$CMUX_NEXT_DMG_SIZE" ] || [ "$actual_sha256" != "$CMUX_NEXT_DMG_SHA256" ]; then
+        log "Artifact mismatch: $1"
+        log "Expected: sha256=$CMUX_NEXT_DMG_SHA256 size=$CMUX_NEXT_DMG_SIZE"
+        log "Actual: sha256=$actual_sha256 size=$actual_size"
+        return 1
+    fi
+}
+has_arm64() {
+    local description
+    [ -f "$1" ] || return 1
+    description=$(/usr/bin/file -bL "$1") || return 1
+    case "$description" in Mach-O*arm64*) return 0 ;; *) return 1 ;; esac
 }
 verify_next() {
     local target=$1 executable team assessment status
@@ -349,7 +363,7 @@ verify_next() {
     [ "$(plist "$target" CFBundleVersion)" = "$CMUX_NEXT_BUILD" ] || return 1
     executable=$(plist "$target" CFBundleExecutable) || return 1
     case "$executable" in ''|*/*) return 1 ;; esac
-    /usr/bin/lipo -archs "$target/Contents/MacOS/$executable" | grep -qw arm64 || return 1
+    has_arm64 "$target/Contents/MacOS/$executable" || return 1
     /usr/bin/codesign --verify --deep --strict "$target" 2>&1 || return 1
     team=$(/usr/bin/codesign -dv --verbose=4 "$target" 2>&1) || return 1
     printf '%s\n' "$team" | grep -Fxq "TeamIdentifier=$CMUX_TEAM_ID" || return 1

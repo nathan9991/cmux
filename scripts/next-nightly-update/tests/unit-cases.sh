@@ -148,6 +148,16 @@ RC
 
 T19() {
     python3 -I "$TEST_DIR/check-clt-tools.py" "$PACKAGE_DIR"
-    # Architecture-only unit coverage is deferred until its helper exists:
-    # verify_next also requires a signed, notarized bundle and Gatekeeper access.
+    # Inspect real Mach-O bytes without executing the binary or needing CLT.
+    /bin/cp -c /bin/ls "$CASE_DIR/arm64 executable"
+    assert has_arm64 "$CASE_DIR/arm64 executable"
+    printf '#!/bin/sh\nprintf arm64\\n\n' > "$CASE_DIR/arm64 script"
+    chmod +x "$CASE_DIR/arm64 script"
+    if has_arm64 "$CASE_DIR/arm64 script"; then
+        echo 'FAIL arm64 text mistaken for a Mach-O architecture'; return 1
+    fi
+    if has_arm64 "$CASE_DIR/missing-arm64"; then
+        echo 'FAIL missing executable accepted'; return 1
+    fi
+    echo 'PASS arm64 Mach-O accepted; script and missing executable rejected'
 }

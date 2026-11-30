@@ -4,7 +4,8 @@ This Bash 3.2 package installs the pinned official arm64 NEXT NIGHTLY build
 `1.0.0-nightly.4633054079301` over `cmux NIGHTLY.app`, preserves profile data and
 the Spike icon, and restores the previous app, profile, preferences and hook on
 rollback. The bundle id remains `com.cmuxterm.app.nightly`. Versions are read
-from Info.plist; the executable is never run.
+from Info.plist; the executable is never run. Architecture checks use the
+base-system `file` tool; the shipped scripts require no Command Line Tools.
 
 ## Build and transfer a package
 
@@ -59,9 +60,14 @@ explicit, optional `--refresh-dock` step described below.
 Omit `--dmg` to download to the state directory. Downloads first attempt resume
 with `curl -C -`; a server that explicitly rejects ranges triggers a fresh
 transfer. Incomplete transfers remain resumable. Completed files, including
-cached ones, must match both size and SHA-256. A mismatching supplied `--dmg`
-file is removed, as are corrupt cached or completed partial files: only pass a
-copy if the source must be retained. Three GB free space is required.
+cached ones, must match both size and SHA-256. A supplied `--dmg` file is never
+deleted or modified, even if it is inside `STATE/downloads`. A missing supplied
+file reports `not found` and exits 3; a mismatch reports expected and actual
+SHA-256 and size, leaves the file untouched, and exits 3. Only corrupt managed
+downloads and their `.part` files under `STATE/downloads` are removed. Relative
+`--dmg` paths are made absolute when parsing arguments, so the exit-75 rerun
+command works from any directory with the same environment. Three GB free space
+is required.
 If DMG attachment reports `Resource busy`, the installer exits 4 and explains
 that the image is already attached elsewhere: detach it yourself or use a copy.
 It never detaches another mount to resolve this error.
@@ -336,6 +342,7 @@ Logs are `STATE/logs/install-<runid>.log` and
 # Checks that need neither DMG mounts nor process listing:
 /bin/bash scripts/next-nightly-update/tests/check-helpers.sh
 /bin/bash scripts/next-nightly-update/tests/run.sh T18
+/bin/bash scripts/next-nightly-update/tests/run.sh T19
 # No DMG mounts, but real process inspection is required:
 /bin/bash scripts/next-nightly-update/tests/run.sh T17
 ```
@@ -389,8 +396,15 @@ refresh after application and on an already-applied run, bypassing debounce,
 no refresh without the flag or after failed validation, and no restart commands in the automatic entrypoints. It never
 touches the real Dock. T18 sources the common functions against synthetic rc
 files covering path spellings, guards, command wrappers, arguments, redirects,
-comments, candidate ordering and no match. T17/T18 need no external fixtures
-or DMG mounts and run even when the integration fixtures are missing.
+comments, candidate ordering and no match. T19 rejects Command Line Tools shims
+throughout the shipped scripts and checks arm64 detection against a cloned
+system executable, a shell script and a missing file. T17–T19 need no external
+fixtures or DMG mounts and run even when the integration fixtures are missing.
+T3 checks that corrupt supplied DMGs survive hash and size rejection, with
+expected/actual diagnostics, while corrupt managed partial downloads are removed.
+T20 checks the missing-file diagnostic and exit 3. T21 checks a relative `--dmg`
+path containing a space and executes the printed exit-75 rerun command from a
+different working directory.
 
 Fixture overrides: `CMUX_TEST_OLD_APP`, `CMUX_TEST_DMG`, `CMUX_TEST_ICNS`,
 `CMUX_TEST_HOOK`. Defaults are the paths supplied for this implementation.

@@ -4,15 +4,23 @@ set -o pipefail
 UPD_PACKAGE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=lib/common.sh
 . "$UPD_PACKAGE_DIR/lib/common.sh"
-DMG=; DRY_RUN=0; STAGE_ONLY=0; STATUS=0
+DMG=; DMG_SUPPLIED=0; DRY_RUN=0; STAGE_ONLY=0; STATUS=0
 usage() {
     echo 'Usage: install-next.sh [--dmg PATH] [--dry-run] [--stage-only] [--status] [--no-icon] [-h]'
     echo '--no-icon is a compatibility no-op; installation always keeps the app pristine.'
 }
-RERUN=$(printf '%q ' /bin/bash "$UPD_PACKAGE_DIR/install-next.sh" "$@")
+RERUN_ARGS=(/bin/bash "$UPD_PACKAGE_DIR/install-next.sh")
 while [ "$#" -gt 0 ]; do
+    RERUN_ARGS+=("$1")
     case "$1" in
-        --dmg) [ "$#" -ge 2 ] || { usage; exit 2; }; DMG=$2; shift 2 ;;
+        --dmg)
+            [ "$#" -ge 2 ] || { usage; exit 2; }
+            DMG=$2; DMG_SUPPLIED=1
+            case "$DMG" in /*) ;; *) DMG=$PWD/$DMG ;; esac
+            valid_path "$DMG"
+            [ -f "$DMG" ] || die 3 "Artifact not found: $DMG"
+            RERUN_ARGS+=("$DMG")
+            shift 2 ;;
         --dry-run) DRY_RUN=1; shift ;;
         --stage-only) STAGE_ONLY=1; shift ;;
         --status) STATUS=1; shift ;;
@@ -21,6 +29,7 @@ while [ "$#" -gt 0 ]; do
         *) usage; exit 2 ;;
     esac
  done
+RERUN=$(printf '%q ' "${RERUN_ARGS[@]}")
 validate_paths
 detect_app
 if [ "$DRY_RUN" = 1 ]; then
@@ -57,7 +66,7 @@ fi
 mkdir -p "$STATE/downloads" "$STATE/staged"
 AVAILABLE=$(df -Pk "$STATE" | awk 'END {print $4}')
 [ "$AVAILABLE" -ge 3000000 ] || die 3 'At least 3 GB free space is required.'
-if [ -z "$DMG" ]; then
+if [ "$DMG_SUPPLIED" = 0 ]; then
     DMG=$STATE/downloads/$CMUX_NEXT_DMG_NAME
     if [ ! -f "$DMG" ]; then
         log "Downloading/resuming ${CMUX_UPD_DMG_URL:-$CMUX_NEXT_DMG_URL}"
@@ -74,7 +83,13 @@ if [ -z "$DMG" ]; then
         mv "$DMG.part" "$DMG"
     fi
 fi
-if ! verify_artifact "$DMG"; then rm -f "$DMG"; die 3 'Artifact size/sha256 mismatch; bad file removed.'; fi
+if ! verify_artifact "$DMG"; then
+    if [ "$DMG_SUPPLIED" = 0 ]; then
+        rm -f "$DMG"
+        die 3 'Artifact size/sha256 mismatch; bad cached download removed.'
+    fi
+    die 3 'Artifact size/sha256 mismatch; supplied --dmg file left untouched.'
+fi
 log "Artifact verified: $DMG"
 STAGE=$STATE/staged/$CMUX_NEXT_BUILD
 RECEIPT=$STAGE/staged.ok
