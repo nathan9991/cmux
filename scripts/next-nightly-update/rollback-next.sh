@@ -4,14 +4,18 @@ set -o pipefail
 UPD_PACKAGE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=lib/common.sh
 . "$UPD_PACKAGE_DIR/lib/common.sh"
-SELECTED_RUN=; FROM_BACKUP=; DRY_RUN=0
+SELECTED_RUN=; FROM_BACKUP=; DRY_RUN=0; FORCE=0
 RERUN=$(printf '%q ' /bin/bash "$UPD_PACKAGE_DIR/rollback-next.sh" "$@")
-usage() { echo 'Usage: rollback-next.sh [--run-id ID] [--from-backup PATH] [--dry-run] [-h]'; }
+usage() {
+    echo 'Usage: rollback-next.sh [--run-id ID] [--from-backup PATH] [--dry-run] [--force] [-h]'
+    echo '--force restores the snapshot again even if this run already has rolled_back_at.'
+}
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --run-id) [ "$#" -ge 2 ] || { usage; exit 2; }; SELECTED_RUN=$2; shift 2 ;;
         --from-backup) [ "$#" -ge 2 ] || { usage; exit 2; }; FROM_BACKUP=$2; shift 2 ;;
         --dry-run) DRY_RUN=1; shift ;;
+        --force) FORCE=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) usage; exit 2 ;;
     esac
@@ -22,6 +26,10 @@ load_record() {
     RECORD=$STATE/state.env
     if [ -n "$SELECTED_RUN" ]; then RECORD=$STATE/records/$SELECTED_RUN.env; fi
     [ -f "$RECORD" ] || die 6 'No install record; specify an existing --run-id.'
+    RECORD_RUNID=$(field "$RECORD" runid)
+    case "$RECORD_RUNID" in ''|*[!a-zA-Z0-9_-]*) die 6 'Invalid recorded run id.' ;; esac
+    # Prefer the per-run record, including a completion recorded before state.env.
+    if [ -f "$STATE/records/$RECORD_RUNID.env" ]; then RECORD=$STATE/records/$RECORD_RUNID.env; fi
     FROM_VERSION=$(field "$RECORD" from_version)
     BACKUP=$(field "$RECORD" backup_app)
     SNAPSHOT=$(field "$RECORD" snapshot_dir)
@@ -32,6 +40,12 @@ load_record() {
     [ -f "$SNAPSHOT/snapshot.ok" ] || die 6 'Snapshot is incomplete.'
 }
 prefs_match() {
+    if [ -f "$SNAPSHOT/prefs/target.path" ]; then
+        same_fingerprint "$PREF_DOMAIN" "$SNAPSHOT/prefs/link.fingerprint" || return 1
+    elif [ -L "$PREF_DOMAIN" ]; then
+        # Restore the recorded regular file without following a new target.
+        return 1
+    fi
     if [ "$(field "$SNAPSHOT/prefs/state.env" prefs_state)" = absent ]; then
         if exists "$PREF_DOMAIN"; then return 1; fi
         return 0
@@ -47,7 +61,7 @@ prefs_match() {
 extra_current_roots() {
     local rel
     while IFS= read -r rel; do
-        [ "$(root_policy "$rel")" = snapshot ] || continue
+        [ "$(snapshot_policy "$rel")" = snapshot ] || continue
         if ! awk -F '\t' -v p="$rel" '$3==p {found=1} END {exit !found}' "$SNAPSHOT/roots.tsv"; then
             if exists "$UPD_HOME/$rel"; then printf '%s\n' "$rel"; fi
         fi
@@ -57,7 +71,7 @@ profile_matches() {
     local id state rel kind path
     while IFS=$'\t' read -r id state rel; do
         [ "$(root_policy "$rel")" = snapshot ] || continue
-        same_fingerprint "$UPD_HOME/$rel" "$SNAPSHOT/fingerprints/$id" || return 1
+        snapshot_root_matches "$id" "$rel" || return 1
     done < "$SNAPSHOT/roots.tsv"
     [ -z "$(extra_current_roots)" ] || return 1
     prefs_match || return 1
@@ -75,7 +89,7 @@ app_matches() {
     if [ -f "$SNAPSHOT/app.fingerprint" ]; then same_fingerprint "$APP" "$SNAPSHOT/app.fingerprint"; fi
 }
 validate_snapshot() {
-    local id state rel
+    local id state rel target
     while IFS=$'\t' read -r id state rel; do
         case "$id" in ''|*[!0-9]*) die 6 'Invalid snapshot root id.' ;; esac
         case "$rel" in ''|/*|../*|*/../*|*/..) die 6 'Invalid snapshot root path.' ;; esac
@@ -83,15 +97,152 @@ validate_snapshot() {
         # Older records may include the now inventory-only NEXT nightly logs.
         [ "$(root_policy "$rel")" = snapshot ] || continue
         same_fingerprint "$SNAPSHOT/roots/$id" "$SNAPSHOT/fingerprints/$id" || die 6 "Damaged snapshot root: $rel"
+        if [ -f "$SNAPSHOT/targets/$id.path" ]; then
+            target=$(cat "$SNAPSHOT/targets/$id.path")
+            valid_path "$target"
+            protected_container "$target" && continue
+            same_fingerprint "$SNAPSHOT/targets/$id" "$SNAPSHOT/target-fingerprints/$id" || die 6 "Damaged snapshot target: $rel"
+        fi
     done < "$SNAPSHOT/roots.tsv"
     if [ "$(field "$SNAPSHOT/prefs/state.env" prefs_state)" = present ]; then
         same_fingerprint "$SNAPSHOT/prefs/$CMUX_BUNDLE_ID.plist" "$SNAPSHOT/prefs/fingerprint" || die 6 'Damaged preferences snapshot.'
+        if [ -f "$SNAPSHOT/prefs/target.path" ]; then
+            valid_path "$(cat "$SNAPSHOT/prefs/target.path")"
+            same_fingerprint "$SNAPSHOT/prefs/link" "$SNAPSHOT/prefs/link.fingerprint" || die 6 'Damaged preferences link snapshot.'
+        fi
     fi
     for kind in bashrc script icon_dir; do
         same_fingerprint "$SNAPSHOT/hook/$kind" "$SNAPSHOT/hook/$kind.fingerprint" || die 6 "Damaged hook snapshot: $kind"
     done
 }
+already_rolled_back() {
+    local completed
+    completed=$(field "$RECORD" rolled_back_at)
+    if [ -n "$completed" ] && [ "$FORCE" = 0 ]; then
+        log "already rolled back at $completed"
+        exit 0
+    fi
+}
+write_rollback_completion() {
+    local completed=$1 record
+    for record in "$RECORD" "$STATE/state.env"; do
+        [ -f "$record" ] || continue
+        [ "$(field "$record" runid)" = "$RECORD_RUNID" ] || continue
+        /usr/bin/awk '!/^rolled_back_at=/' "$record" > "$record.rollback-$$" || return 1
+        if [ -n "$completed" ]; then kv rolled_back_at "$completed" >> "$record.rollback-$$" || return 1; fi
+        mv -f "$record.rollback-$$" "$record" || return 1
+    done
+}
+record_rollback_completion() {
+    local completed
+    completed=$(date -u '+%Y-%m-%dT%H:%M:%SZ') || return 1
+    write_rollback_completion "$completed"
+}
+restore_path() {
+    local path=$1 saved=$2 mark=$3 displaced=$4
+    protected_entry "$path" && return 1
+    if same_fingerprint "$path" "$mark"; then return 0; fi
+    if exists "$path"; then
+        mkdir -p "$(dirname "$displaced")" || return 1
+        mv "$path" "$displaced" || return 1
+    fi
+    if exists "$saved"; then snapshot_copy "$saved" "$path" || return 1; fi
+    same_fingerprint "$path" "$mark"
+}
+restore_app() {
+    local restore_ok had_current result
+    log "Restoring app $FROM_VERSION."
+    RESTORE_FROM=$BACKUP; COPY_BACKUP=0
+    if ! app_matches; then
+        if [ "$FROM_VERSION" != missing ]; then
+            if [ ! -d "$BACKUP" ]; then
+                if [ -z "$FROM_BACKUP" ]; then
+                    log 'ERROR: recorded backup is missing; supply --from-backup PATH (source will only be copied).'
+                    return 1
+                fi
+                RESTORE_FROM=$FROM_BACKUP; COPY_BACKUP=1
+            fi
+            if [ "$(plist "$RESTORE_FROM" CFBundleIdentifier)" != "$CMUX_BUNDLE_ID" ] ||
+                [ "$(plist "$RESTORE_FROM" CFBundleShortVersionString)" != "$FROM_VERSION" ]; then
+                log 'ERROR: backup bundle id/version does not match the record.'; return 1
+            fi
+            if [ "$COPY_BACKUP" = 0 ] && [ "$(stat -f %d "$APPS_DIR")" != "$(stat -f %d "$(dirname "$RESTORE_FROM")")" ]; then
+                log 'ERROR: backup and app must be on the same volume.'; return 1
+            fi
+        fi
+        had_current=0
+        if exists "$APP"; then
+            mv "$APP" "$DISPLACED/$CMUX_APP_NAME" || { permission_message; return 1; }
+            unregister_app "$DISPLACED/$CMUX_APP_NAME"
+            had_current=1
+        fi
+        restore_ok=1
+        if [ "$FROM_VERSION" != missing ]; then
+            if [ "$COPY_BACKUP" = 1 ]; then
+                /usr/bin/ditto "$RESTORE_FROM" "$APP" || restore_ok=0
+            else mv "$RESTORE_FROM" "$APP" || restore_ok=0; fi
+        fi
+        if [ "$restore_ok" = 0 ]; then
+            if exists "$APP"; then
+                mv "$APP" "$DISPLACED/incomplete-restore.app" || {
+                    log "ERROR: incomplete app could not be moved; previous app remains at $DISPLACED/$CMUX_APP_NAME"
+                    return 1
+                }
+            fi
+            if [ "$had_current" = 1 ]; then
+                mv "$DISPLACED/$CMUX_APP_NAME" "$APP" || log "ERROR: previous app remains at $DISPLACED/$CMUX_APP_NAME"
+                register_app "$APP"
+            fi
+            permission_message; return 1
+        fi
+    fi
+    if [ "$FROM_VERSION" != missing ]; then
+        if [ "$(plist "$APP" CFBundleIdentifier)" != "$CMUX_BUNDLE_ID" ] ||
+            [ "$(plist "$APP" CFBundleShortVersionString)" != "$FROM_VERSION" ]; then
+            log 'ERROR: restored app has unexpected identity/version.'; return 1
+        fi
+        result=0
+        /usr/bin/codesign --verify --deep "$APP" > "$DISPLACED/restored-codesign.txt" 2>&1 || result=$?
+        kv codesign_status "$result" > "$DISPLACED/rollback.env" || return 1
+        log "Restored app non-strict codesign status=$result (recorded; NEXT and legacy icon patches invalidate sealed resources)."
+        if [ "$COPY_BACKUP" = 1 ] && [ "$result" != 0 ]; then
+            log 'WARNING: this --from-backup copy has a broken resource seal and a new file identity. macOS 26.1 Gatekeeper may refuse this never-launched copy as "damaged and cannot be opened".'
+            log 'Reinstall the old official nightly pristine, launch it once, then let the hook re-patch its icon.'
+        fi
+        register_app "$APP"
+    fi
+}
+restore_prefs() {
+    log 'Restoring preferences.'
+    protected_entry "$PREF_DOMAIN" && return 1
+    if prefs_match; then return 0; fi
+    if [ -f "$SNAPSHOT/prefs/target.path" ]; then
+        local target
+        target=$(cat "$SNAPSHOT/prefs/target.path") || return 1
+        protected_container "$target" && return 1
+        restore_path "$target" "$SNAPSHOT/prefs/$CMUX_BUNDLE_ID.plist" "$SNAPSHOT/prefs/fingerprint" "$DISPLACED/prefs/target" || return 1
+        restore_path "$PREF_DOMAIN" "$SNAPSHOT/prefs/link" "$SNAPSHOT/prefs/link.fingerprint" "$DISPLACED/prefs/link" || return 1
+        prefs_match
+        return
+    fi
+    mkdir -p "$DISPLACED/prefs" "$(dirname "$PREF_DOMAIN")" || return 1
+    if exists "$PREF_DOMAIN"; then
+        # Preserve a newly introduced link itself, never copy its target's
+        # contents (which may now live inside a protected container).
+        /bin/cp -PRp "$PREF_DOMAIN" "$DISPLACED/prefs/$CMUX_BUNDLE_ID.plist" || return 1
+        /bin/rm -f "$PREF_DOMAIN" || return 1
+    fi
+    if [ "$(field "$SNAPSHOT/prefs/state.env" prefs_state)" = present ]; then
+        /bin/cp -p "$SNAPSHOT/prefs/$CMUX_BUNDLE_ID.plist" "$PREF_DOMAIN" || return 1
+    fi
+    prefs_match
+}
+rollback_failure() {
+    FAILURES=$((FAILURES + 1))
+    log "ERROR: failed to restore $1; rerun rollback after correcting the error."
+}
 load_record
+already_rolled_back
 PIDS=$(running_pids) || die 6 'Cannot inspect running processes; refusing rollback.'
 [ -z "$PIDS" ] || block_running 'ROLLBACK BLOCKED.' "$PIDS" "$RERUN"
 if [ "$DRY_RUN" = 1 ]; then
@@ -99,85 +250,50 @@ if [ "$DRY_RUN" = 1 ]; then
     report_next_roots_left_in_place
     exit 0
 fi
+[ -z "$FROM_BACKUP" ] || valid_path "$FROM_BACKUP"
 acquire_lock
 load_record
+already_rolled_back
 validate_snapshot
-if app_matches && profile_matches; then log 'already rolled back'; report_next_roots_left_in_place; exit 0; fi
 start_log rollback
-RESTORE_FROM=$BACKUP; COPY_BACKUP=0
-# If the app was restored in a previous partial rollback, finish the data restore.
-NEED_APP=1
-if app_matches; then NEED_APP=0; fi
-if [ "$NEED_APP" = 1 ] && [ "$FROM_VERSION" != missing ]; then
-    if [ ! -d "$BACKUP" ]; then
-        [ -n "$FROM_BACKUP" ] || die 6 'Recorded backup is missing; supply --from-backup PATH (source will only be copied).'
-        RESTORE_FROM=$FROM_BACKUP; COPY_BACKUP=1
-    fi
-    valid_path "$RESTORE_FROM"
-    [ "$(plist "$RESTORE_FROM" CFBundleIdentifier)" = "$CMUX_BUNDLE_ID" ] && [ "$(plist "$RESTORE_FROM" CFBundleShortVersionString)" = "$FROM_VERSION" ] || die 4 'Backup bundle id/version does not match the record.'
-    if [ "$COPY_BACKUP" = 0 ] && [ "$(stat -f %d "$APPS_DIR")" != "$(stat -f %d "$(dirname "$RESTORE_FROM")")" ]; then die 5 'Backup and app must be on the same volume.'; fi
-fi
 PIDS=$(running_pids) || die 6 'Cannot inspect running processes; refusing rollback.'
 [ -z "$PIDS" ] || block_running 'ROLLBACK BLOCKED.' "$PIDS" "$RERUN"
+# A forced restore is a new incomplete attempt until every step succeeds.
+# Clear both records before mutation so an ordinary rerun can finish failures.
+if [ "$FORCE" = 1 ]; then
+    write_rollback_completion '' || die 5 'Could not clear the previous rollback completion; no restore attempted.'
+fi
 DISPLACED=$STATE/rollback-displaced/$RUNID
-mkdir -p "$DISPLACED"
-if [ "$NEED_APP" = 1 ]; then
-    HAD_CURRENT=0
-    if exists "$APP"; then
-        mv "$APP" "$DISPLACED/$CMUX_APP_NAME" || { permission_message; die 5 'Could not displace current app.'; }
-        HAD_CURRENT=1
-    fi
-    RESTORED=1
-    if [ "$FROM_VERSION" != missing ]; then
-        if [ "$COPY_BACKUP" = 1 ]; then
-            /usr/bin/ditto "$RESTORE_FROM" "$APP" || RESTORED=0
-        else mv "$RESTORE_FROM" "$APP" || RESTORED=0; fi
-    fi
-    if [ "$RESTORED" = 0 ]; then
-        if exists "$APP"; then mv "$APP" "$DISPLACED/incomplete-restore.app"; fi
-        if [ "$HAD_CURRENT" = 1 ]; then mv "$DISPLACED/$CMUX_APP_NAME" "$APP"; fi
-        permission_message; die 5 'App restore failed; previous app restored.'
-    fi
-fi
-if [ "$FROM_VERSION" != missing ]; then
-    [ "$(plist "$APP" CFBundleIdentifier)" = "$CMUX_BUNDLE_ID" ] && [ "$(plist "$APP" CFBundleShortVersionString)" = "$FROM_VERSION" ] || die 4 'Restored app has unexpected identity/version.'
-    RESULT=0
-    /usr/bin/codesign --verify --deep "$APP" > "$DISPLACED/restored-codesign.txt" 2>&1 || RESULT=$?
-    kv codesign_status "$RESULT" > "$DISPLACED/rollback.env"
-    log "Restored app non-strict codesign status=$RESULT (recorded; NEXT and legacy icon patches invalidate sealed resources)."
-fi
-restore_path() {
-    local path=$1 saved=$2 mark=$3 displaced=$4
-    if same_fingerprint "$path" "$mark"; then return 0; fi
-    if exists "$path"; then mkdir -p "$(dirname "$displaced")"; mv "$path" "$displaced"; fi
-    if exists "$saved"; then clone_copy "$saved" "$path"; fi
-}
+mkdir -p "$DISPLACED" || die 5 'Could not create rollback displacement directory.'
+FAILURES=0
+restore_app || rollback_failure "app $APP"
+restore_prefs || rollback_failure "preferences $PREF_DOMAIN"
+log 'Restoring original hook.'
+restore_path "$ICON_DIR" "$SNAPSHOT/hook/icon_dir" "$SNAPSHOT/hook/icon_dir.fingerprint" "$DISPLACED/hook/icon_dir" || rollback_failure "hook $ICON_DIR"
+# A script inside ICON_DIR has already been attempted with that directory.
+case "$HOOK_PATH" in "$ICON_DIR/"*) ;; *)
+    restore_path "$HOOK_PATH" "$SNAPSHOT/hook/script" "$SNAPSHOT/hook/script.fingerprint" "$DISPLACED/hook/script" || rollback_failure "hook $HOOK_PATH" ;;
+esac
+restore_path "$UPD_HOME/.bashrc" "$SNAPSHOT/hook/bashrc" "$SNAPSHOT/hook/bashrc.fingerprint" "$DISPLACED/hook/bashrc" || rollback_failure "hook rc $UPD_HOME/.bashrc"
 while IFS=$'\t' read -r ID _ROOT_STATE REL; do
     [ "$(root_policy "$REL")" = snapshot ] || continue
-    restore_path "$UPD_HOME/$REL" "$SNAPSHOT/roots/$ID" "$SNAPSHOT/fingerprints/$ID" "$DISPLACED/profile/$REL"
+    log "Restoring profile root: $REL"
+    if [ -f "$SNAPSHOT/targets/$ID.path" ]; then
+        TARGET=$(cat "$SNAPSHOT/targets/$ID.path")
+        if protected_container "$TARGET"; then rollback_failure "protected target $TARGET for $REL"
+        else restore_path "$TARGET" "$SNAPSHOT/targets/$ID" "$SNAPSHOT/target-fingerprints/$ID" "$DISPLACED/targets/$ID" || rollback_failure "target $TARGET for $REL"; fi
+    fi
+    restore_path "$UPD_HOME/$REL" "$SNAPSHOT/roots/$ID" "$SNAPSHOT/fingerprints/$ID" "$DISPLACED/profile/$REL" || rollback_failure "profile root $REL"
 done < "$SNAPSHOT/roots.tsv"
 while IFS= read -r REL; do
-    mkdir -p "$(dirname "$DISPLACED/profile/$REL")"
-    mv "$UPD_HOME/$REL" "$DISPLACED/profile/$REL"
+    log "Displacing profile root created after snapshot: $REL"
+    if ! protected_entry "$UPD_HOME/$REL" && mkdir -p "$(dirname "$DISPLACED/profile/$REL")" && mv "$UPD_HOME/$REL" "$DISPLACED/profile/$REL"; then :
+    else rollback_failure "new profile root $REL"; fi
 done < <(extra_current_roots)
-if ! prefs_match; then
-    mkdir -p "$DISPLACED/prefs" "$(dirname "$PREF_DOMAIN")"
-    if exists "$PREF_DOMAIN"; then
-        /bin/cp -p "$PREF_DOMAIN" "$DISPLACED/prefs/$CMUX_BUNDLE_ID.plist"
-        /bin/rm -f "$PREF_DOMAIN"
-    fi
-    if [ "$(field "$SNAPSHOT/prefs/state.env" prefs_state)" = present ]; then
-        /bin/cp -p "$SNAPSHOT/prefs/$CMUX_BUNDLE_ID.plist" "$PREF_DOMAIN"
-    fi
-fi
-restore_path "$ICON_DIR" "$SNAPSHOT/hook/icon_dir" "$SNAPSHOT/hook/icon_dir.fingerprint" "$DISPLACED/hook/icon_dir"
-# A script inside ICON_DIR has already been restored with that directory.
-case "$HOOK_PATH" in "$ICON_DIR/"*) ;; *)
-    restore_path "$HOOK_PATH" "$SNAPSHOT/hook/script" "$SNAPSHOT/hook/script.fingerprint" "$DISPLACED/hook/script" ;;
-esac
-restore_path "$UPD_HOME/.bashrc" "$SNAPSHOT/hook/bashrc" "$SNAPSHOT/hook/bashrc.fingerprint" "$DISPLACED/hook/bashrc"
-profile_matches || die 6 "Restored profile verification failed; all displaced data remains at $DISPLACED"
-if [ "$FROM_VERSION" != missing ]; then register_app "$APP"; fi
-log "Restored app $FROM_VERSION, profile, preferences and original hook from $SNAPSHOT."
-log "Displaced app/data preserved at $DISPLACED."
+if profile_matches; then log 'Restored profile matches snapshot.'
+else rollback_failure 'profile verification'; fi
+log "Rollback summary: $FAILURES failures. Displaced app/data preserved at $DISPLACED."
 report_next_roots_left_in_place
+[ "$FAILURES" = 0 ] || exit 5
+record_rollback_completion || die 5 'Restore completed, but recording rolled_back_at failed; rerun rollback.'
+log "Restored app $FROM_VERSION, profile, preferences and original hook from $SNAPSHOT."

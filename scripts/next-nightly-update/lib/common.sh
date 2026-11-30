@@ -15,7 +15,7 @@ LEGACY_RUNNING_QUIT_MESSAGE='Quit cmux NIGHTLY with Cmd-Q, then run:'
 ICNS=$ICON_DIR/cmux-spike.icns
 PREF_REL=Library/Preferences/$CMUX_BUNDLE_ID.plist
 PREF_DOMAIN=$UPD_HOME/$PREF_REL
-LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+LSREGISTER=${CMUX_UPD_LSREGISTER:-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister}
 LOG_FILE=
 LOCK_OWNED=0
 MOUNTPOINT=
@@ -66,6 +66,10 @@ detect_app() {
 register_app() {
     [ "${CMUX_UPD_NO_LSREGISTER:-0}" != 1 ] || return 0
     "$LSREGISTER" -f "$1" >/dev/null 2>&1 || :
+}
+unregister_app() {
+    [ "${CMUX_UPD_NO_LSREGISTER:-0}" != 1 ] || return 0
+    "$LSREGISTER" -u "$1" >/dev/null 2>&1 || :
 }
 detach_image() {
     [ -n "$MOUNTPOINT" ] || return 0
@@ -127,36 +131,72 @@ start_log() {
     LOG_FILE=$STATE/logs/$1-$RUNID.log
     log "$1 run $RUNID ($(date -u '+%Y-%m-%dT%H:%M:%SZ'))"
 }
+lsof_mappings() (
+    # Keep native process inspection bounded, including kernel calls that lsof's
+    # own -S timeout cannot interrupt. Only this invocation's child is signalled.
+    local child watchdog result=0
+    /usr/sbin/lsof "$@" &
+    child=$!
+    /usr/bin/perl -e 'sleep 10; kill 9, $ARGV[0]' "$child" </dev/null >/dev/null 2>&1 &
+    watchdog=$!
+    trap 'kill "$watchdog" "$child" 2>/dev/null || :' INT TERM HUP
+    wait "$child" || result=$?
+    kill "$watchdog" 2>/dev/null || :
+    wait "$watchdog" 2>/dev/null || :
+    return "$result"
+)
 running_pids() {
     # Match argv[0], never an ancestor shell's argument mentioning this path.
-    local listing
-    listing=$(/bin/ps -axww -o pid=,command=) || return 1
-    printf '%s\n' "$listing" | /usr/bin/awk -v app_prefix="$APP/" \
+    local listing mappings service details pids mapped service_pids='' service_pid uid
+    listing=$(/bin/ps -axww -o pid=,command=) || { log 'ERROR: ps process inspection failed.' >&2; return 1; }
+    mappings=$(lsof_mappings -nP -w -F pn -d txt) || {
+        log 'ERROR: lsof executable mapping inspection failed; refusing to change app or profile.' >&2
+        return 1
+    }
+    pids=$(printf '%s\n' "$listing" | /usr/bin/awk -v app_prefix="$APP/" \
         -v host_prefix="$UPD_HOME/Library/Application Support/cmux-tui/host-exe/" -v self="$$" '
         { pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "");
-          if (pid != self && (index($0,app_prefix)==1 || index($0,host_prefix)==1)) print pid }'
+          if (pid != self && (index($0,app_prefix)==1 || index($0,host_prefix)==1)) print pid }') || return 1
+    mapped=$(printf '%s\n' "$mappings" | /usr/bin/awk -v app_prefix="$APP/" \
+        -v host_prefix="$UPD_HOME/Library/Application Support/cmux-tui/host-exe/" '
+        /^p[0-9]+$/ {pid=substr($0,2)}
+        /^n/ {name=substr($0,2); if (pid && (index(name,app_prefix)==1 || index(name,host_prefix)==1)) print pid}') || return 1
+    uid=$(/usr/bin/id -u) || return 1
+    for service in server launch-preread; do
+        # A missing service is normal; launchctl reports it with a nonzero exit.
+        if details=$(/bin/launchctl print "gui/$uid/$CMUX_BUNDLE_ID.$service" 2>/dev/null); then
+            if printf '%s\n' "$details" | grep -Eq '^[[:space:]]*state = running[[:space:]]*$'; then
+                service_pid=$(printf '%s\n' "$details" | /usr/bin/awk '$1=="pid" && $2=="=" && $3~/^[0-9]+$/ {print $3; exit}') || return 1
+                if [ -z "$service_pid" ]; then
+                    log "ERROR: running launchd service $service has no inspectable pid; refusing update." >&2
+                    return 1
+                fi
+                service_pids="$service_pids
+$service_pid"
+            fi
+        fi
+    done
+    printf '%s\n%s\n%s\n' "$pids" "$mapped" "$service_pids" | /usr/bin/awk 'NF' | sort -nu
 }
 main_process_launch_approved() {
-    # Helpers can survive a Sparkle swap. Only the exact main executable counts,
-    # and its process must have started after this on-disk executable was placed.
-    local executable=$1/Contents/MacOS/cmux identity ctime listing pids pid started epoch
-    identity=$(/usr/bin/stat -f '%d:%i:%c' "$executable") || return 1
-    ctime=${identity##*:}
-    case "$ctime" in ''|*[!0-9]*) return 1 ;; esac
+    # Helpers can survive a Sparkle swap. Match this exact main executable's
+    # inode, regardless of metadata changes made since the process launched.
+    local executable=$1/Contents/MacOS/cmux inode listing pids pid mappings
+    inode=$(/usr/bin/stat -f %i "$executable") || return 1
+    case "$inode" in ''|*[!0-9]*) return 1 ;; esac
     listing=$(/bin/ps -axww -o pid=,command=) || return 1
     pids=$(printf '%s\n' "$listing" | /usr/bin/awk -v executable="$executable" -v self="$$" '
         { pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "");
           if (pid != self && ($0 == executable || index($0,executable " ")==1)) print pid }') || return 1
     while IFS= read -r pid; do
         case "$pid" in ''|*[!0-9]*) continue ;; esac
-        started=$(LC_ALL=C /bin/ps -o lstart= -p "$pid") || continue
-        # ps pads single-digit days and may pad the entire field. Normalize both.
-        started=$(printf '%s\n' "$started" | /usr/bin/awk 'NF==5 {printf "%s %s %2d %s %s\n",$1,$2,$3,$4,$5}') || continue
-        [ -n "$started" ] || continue
-        epoch=$(LC_ALL=C /bin/date -j -f '%a %b %e %T %Y' "$started" '+%s' 2>/dev/null) || continue
-        case "$epoch" in ''|*[!0-9]*) continue ;; esac
-        if [ "$epoch" -ge "$ctime" ] && kill -0 "$pid" 2>/dev/null &&
-            [ "$(/usr/bin/stat -f '%d:%i:%c' "$executable")" = "$identity" ]; then
+        mappings=$(lsof_mappings -nP -a -p "$pid" -d txt -F in) || return 1
+        if printf '%s\n' "$mappings" | /usr/bin/awk -v executable="$executable" -v expected="$inode" '
+            /^f/ {inode=""}
+            /^i/ {inode=substr($0,2)}
+            /^n/ {if (substr($0,2)==executable && ("i" inode)==("i" expected)) found=1}
+            END {exit !found}' && kill -0 "$pid" 2>/dev/null &&
+            [ "$(/usr/bin/stat -f %i "$executable")" = "$inode" ]; then
             return 0
         fi
     done <<< "$pids"
@@ -172,20 +212,39 @@ block_running() {
     exit 75
 }
 clone_copy() {
-    mkdir -p "$(dirname "$2")"
+    mkdir -p "$(dirname "$2")" || return 1
     if ! /bin/cp -cRp "$1" "$2" 2>/dev/null; then
-        rm -rf "$2"
-        # ditto preserves nested links but follows a source-argument symlink.
-        # Copy a root link itself, including dangling links, without cloning.
-        if [ -L "$1" ]; then /bin/cp -PRp "$1" "$2"
-        else /usr/bin/ditto "$1" "$2"; fi
+        rm -rf "$2" || return 1
+        # Recursive physical copying also preserves root/dangling links and
+        # never opens FIFO content if a source changes type during the copy.
+        /bin/cp -PRp "$1" "$2"
     fi
 }
+snapshot_copy() (
+    # Never pass a directory containing IPC nodes to ditto. The explicit tar
+    # member list excludes special files; tar itself never reads FIFO content.
+    # Pax retains subsecond mtimes as well as modes, xattrs and physical links.
+    set -o pipefail
+    if [ -L "$1" ] || [ -f "$1" ]; then clone_copy "$1" "$2"; return; fi
+    [ -d "$1" ] || return 0
+    mkdir -p "$2" || return 1
+    cd "$1" || return 1
+    /usr/bin/perl -MFile::Find -e '
+        use strict; use warnings;
+        $SIG{__WARN__}=sub {die @_};
+        find({no_chdir=>1, wanted=>sub {
+            lstat($_) or die "lstat $_: $!";
+            print "$_\0" if -l _ || -f _ || -d _;
+        }}, ".");' |
+        /usr/bin/tar --format=pax -cpf - --no-recursion --null -T - |
+        /usr/bin/tar -xpf - -C "$2"
+)
 fingerprint() {
     # Sorted escaped relative paths, sizes, hashes (<50 MiB), modes and symlinks.
     /usr/bin/perl -MDigest::SHA -MFile::Find -e '
         use strict; use warnings;
         my ($root,$full)=@ARGV; my @paths;
+        $SIG{__WARN__}=sub {die @_};
         sub esc { my $s=shift; $s =~ s/([%\t\r\n])/sprintf("%%%02X",ord($1))/ge; return $s }
         if (!-e $root && !-l $root) { print "absent\n"; exit }
         find({no_chdir=>1, follow=>0, wanted=>sub {push @paths,$File::Find::name}}, $root);
@@ -197,7 +256,7 @@ fingerprint() {
             elsif (-f _) { $kind="f"; $size=$s[7];
                 if ($full eq "full" || $size < 50*1024*1024) { open my $f,"<",$p or die "$p: $!";
                     binmode $f; $hash=Digest::SHA->new(256)->addfile($f)->hexdigest; }
-            } elsif (!-d _) { $kind="other"; $size=$s[7]; }
+            } elsif (!-d _) { next; }
             printf "%s\t%s\t%o\t%d\t%s\n",esc($rel),$kind,$s[2]&07777,$size,$hash;
         }' "$1" "${2:-profile}"
 }
@@ -278,7 +337,40 @@ discovered_roots() (
     done
 )
 all_roots() { { known_roots; next_inventory_roots; printf '%s\n' "$PREF_REL"; discovered_roots; } | sort -u; }
+resolved_path() { /usr/bin/perl -MCwd=abs_path -e 'my $p=abs_path(shift); defined $p or exit 1; print "$p\n"' "$1"; }
+path_location() {
+    # Resolve parent aliases, but not the last component: moving an outside
+    # symlink does not move the container content it refers to.
+    local parent
+    parent=$(resolved_path "$(dirname "$1")") || return 1
+    printf '%s/%s\n' "$parent" "${1##*/}"
+}
+protected_container() {
+    local path=$1 mode=${2:-contents} base canonical canonical_home
+    if [ "$mode" = entry ]; then canonical=$(path_location "$path") || canonical=$path
+    else canonical=$(resolved_path "$path") || canonical=$path; fi
+    canonical_home=$(resolved_path "$UPD_HOME") || canonical_home=$UPD_HOME
+    for base in "$UPD_HOME/Library/Containers" "$UPD_HOME/Library/Group Containers" \
+        "$canonical_home/Library/Containers" "$canonical_home/Library/Group Containers"; do
+        case "$path" in "$base"|"$base/"*) return 0 ;; esac
+        base=$(resolved_path "$base") || :
+        [ -n "$base" ] || continue
+        case "$canonical" in "$base"|"$base/"*) return 0 ;; esac
+        # A real ancestor contains protected data; an outside symlink entry
+        # can be displaced without following it into that data.
+        if [ "$mode" != entry ] || [ ! -L "$path" ]; then
+            case "$base/" in "$canonical/"*) return 0 ;; esac
+        fi
+    done
+    return 1
+}
+protected_entry() { protected_container "$1" entry; }
 root_policy() {
+    # Keep recorded policy independent of the current root's symlink target.
+    # Older records may contain direct container roots: always skip those.
+    case "$1" in Library/Containers|Library/Containers/*|Library/'Group Containers'|Library/'Group Containers'/*)
+        printf 'inventory\n'; return ;;
+    esac
     if [ "$1" = "$PREF_REL" ]; then printf 'prefs\n'
     elif next_inventory_roots | grep -Fxq "$1"; then printf 'inventory\n'
     elif case "$1" in Library/Caches/*) true ;; *) false ;; esac; then printf 'inventory\n'
@@ -286,11 +378,15 @@ root_policy() {
     elif printf '%s\n' "${1##*/}" | grep -qi nightly; then printf 'snapshot\n'
     else printf 'inventory\n'; fi
 }
+snapshot_policy() {
+    if protected_container "$UPD_HOME/$1"; then printf 'inventory\n'
+    else root_policy "$1"; fi
+}
 report_roots() {
     local rel
     while IFS= read -r rel; do
-        if exists "$UPD_HOME/$rel"; then log "ROOT: $rel bytes=$(path_bytes "$UPD_HOME/$rel") policy=$(root_policy "$rel")"
-        else log "ROOT: $rel absent bytes=0 policy=$(root_policy "$rel")"; fi
+        if exists "$UPD_HOME/$rel"; then log "ROOT: $rel bytes=$(path_bytes "$UPD_HOME/$rel") policy=$(snapshot_policy "$rel")"
+        else log "ROOT: $rel absent bytes=0 policy=$(snapshot_policy "$rel")"; fi
     done < <(all_roots)
 }
 report_next_roots_left_in_place() {
@@ -300,8 +396,8 @@ report_next_roots_left_in_place() {
         if exists "$UPD_HOME/$rel"; then log "  $UPD_HOME/$rel"; fi
     done < <(next_inventory_roots)
 }
-find_hook() {
-    [ -f "$UPD_HOME/.bashrc" ] || return 0
+hook_references() {
+    [ -f "$1" ] || return 0
     # Tokenize quotes, escaped spaces and control operators without running rc code.
     # Only command positions count, not a guard operand or an echo argument.
     /usr/bin/perl -MText::ParseWords=shellwords -e '
@@ -334,9 +430,29 @@ find_hook() {
                 push @candidates,$path if $path =~ m{^/.*/reapply[^/]*\.sh$};
             }
         }
-        for my $path (@candidates) { if (-f $path) { print "$path\n"; exit } }
-        print "$candidates[0]\n" if @candidates;
-    ' "$UPD_HOME/.bashrc" "$UPD_HOME"
+        print "$_\n" for @candidates;
+    ' "$1" "$UPD_HOME"
+}
+is_spike_hook() {
+    [ -f "$1" ] && grep -Fq cmux-spike-icon "$1" && grep -Fq AppIcon-Xightly "$1"
+}
+find_hook() {
+    local candidate
+    while IFS= read -r candidate; do
+        if is_spike_hook "$candidate"; then printf '%s\n' "$candidate"; return; fi
+    done < <(hook_references "$UPD_HOME/.bashrc")
+    if is_spike_hook "$ICON_DIR/reapply.sh"; then printf '%s\n' "$ICON_DIR/reapply.sh"; fi
+    return 0
+}
+warn_other_hooks() {
+    local rc candidate
+    for rc in .bash_profile .profile .zshrc .zprofile; do
+        while IFS= read -r candidate; do
+            [ "$candidate" != "$HOOK_PATH" ] || continue
+            if [ "$candidate" = "$ICON_DIR/reapply.sh" ] && is_spike_hook "$candidate"; then continue; fi
+            log "WARNING: $UPD_HOME/$rc references $candidate; that script was not upgraded."
+        done < <(hook_references "$UPD_HOME/$rc")
+    done
 }
 verify_artifact() {
     local actual_size actual_sha256
@@ -389,57 +505,121 @@ record_signature() {
     result=0; text=$(/usr/sbin/spctl -a -t exec -vv "$target" 2>&1) || result=$?
     kv "${prefix}spctl_status" "$result"; kv "${prefix}spctl_text" "$(printf '%s' "$text" | tr '\r\n' '||')"
 }
-snapshot_profile() {
-    local rel path policy kind bytes id=0 state
-    SNAPSHOT=$STATE/snapshots/$RUNID
-    mkdir -p "$SNAPSHOT/roots" "$SNAPSHOT/fingerprints" "$SNAPSHOT/prefs" "$SNAPSHOT/hook"
-    : > "$SNAPSHOT/roots.tsv"
-    printf 'path\tkind\tbytes\tsnapshotted\n' > "$SNAPSHOT/inventory.tsv"
+snapshot_verified_copy() {
+    local path=$1 saved=$2 mark=$3
+    protected_container "$path" && return 1
+    if exists "$path"; then snapshot_copy "$path" "$saved" || return 1; fi
+    fingerprint "$saved" > "$mark" || return 1
+    same_fingerprint "$path" "$mark"
+}
+snapshot_root_matches() {
+    local id=$1 rel=$2 target
+    same_fingerprint "$UPD_HOME/$rel" "$SNAPSHOT/fingerprints/$id" || return 1
+    protected_entry "$UPD_HOME/$rel" && return 1
+    if [ -f "$SNAPSHOT/targets/$id.path" ]; then
+        target=$(cat "$SNAPSHOT/targets/$id.path") || return 1
+        protected_container "$target" && return 1
+        same_fingerprint "$target" "$SNAPSHOT/target-fingerprints/$id" || return 1
+    fi
+}
+snapshot_prefs_match() {
+    local target=$PREF_DOMAIN
+    if [ -f "$SNAPSHOT/prefs/target.path" ]; then
+        same_fingerprint "$PREF_DOMAIN" "$SNAPSHOT/prefs/link.fingerprint" || return 1
+        target=$(cat "$SNAPSHOT/prefs/target.path") || return 1
+    fi
+    same_fingerprint "$target" "$SNAPSHOT/prefs/fingerprint"
+}
+snapshot_profile_attempt() {
+    local rel path policy kind bytes id=0 state target
+    if protected_container "$PREF_DOMAIN" || protected_container "$ICON_DIR"; then
+        die 6 'Preferences or icon directory resolves into a protected container; refusing snapshot.'
+    fi
+    mkdir -p "$SNAPSHOT/roots" "$SNAPSHOT/fingerprints" "$SNAPSHOT/prefs" "$SNAPSHOT/hook" \
+        "$SNAPSHOT/targets" "$SNAPSHOT/target-fingerprints" || return 1
+    : > "$SNAPSHOT/roots.tsv" || return 1
+    printf 'path\tkind\tbytes\tsnapshotted\n' > "$SNAPSHOT/inventory.tsv" || return 1
     while IFS= read -r rel; do
-        path=$UPD_HOME/$rel; policy=$(root_policy "$rel"); bytes=0; kind=absent; state=absent
+        path=$UPD_HOME/$rel; policy=$(snapshot_policy "$rel"); bytes=0; kind=absent; state=absent
         if [ "$policy" = snapshot ]; then
             case "$STATE/" in "$path/"*) die 6 "Refusing to snapshot updater state inside $path" ;; esac
         fi
         if exists "$path"; then
             state=present; kind='file'
             if [ -L "$path" ]; then kind=symlink; elif [ -d "$path" ]; then kind=directory; fi
-            bytes=$(path_bytes "$path")
+            bytes=$(path_bytes "$path") || return 1
         fi
         case "$policy" in
             snapshot)
                 id=$((id + 1))
-                printf '%s\t%s\t%s\n' "$id" "$state" "$rel" >> "$SNAPSHOT/roots.tsv"
-                if [ "$state" = present ]; then clone_copy "$path" "$SNAPSHOT/roots/$id"; fi
-                fingerprint "$path" > "$SNAPSHOT/fingerprints/$id"
-                printf '%s\t%s\t%s\t%s\n' "$path" "$kind" "$bytes" "$([ "$state" = present ] && echo y || echo n)" >> "$SNAPSHOT/inventory.tsv"
+                printf '%s\t%s\t%s\n' "$id" "$state" "$rel" >> "$SNAPSHOT/roots.tsv" || return 1
+                snapshot_verified_copy "$path" "$SNAPSHOT/roots/$id" "$SNAPSHOT/fingerprints/$id" || return 1
+                if [ -L "$path" ] && [ -e "$path" ]; then
+                    target=$(resolved_path "$path") || return 1
+                    valid_path "$target"
+                    case "$STATE/" in "$target/"*) die 6 "Refusing to snapshot updater state inside $target" ;; esac
+                    protected_container "$target" && return 1
+                    printf '%s\n' "$target" > "$SNAPSHOT/targets/$id.path" || return 1
+                    snapshot_verified_copy "$target" "$SNAPSHOT/targets/$id" "$SNAPSHOT/target-fingerprints/$id" || return 1
+                fi
+                printf '%s\t%s\t%s\t%s\n' "$path" "$kind" "$bytes" "$([ "$state" = present ] && echo y || echo n)" >> "$SNAPSHOT/inventory.tsv" || return 1
                 ;;
             prefs)
-                kv prefs_state "$state" > "$SNAPSHOT/prefs/state.env"
-                if [ "$state" = present ]; then
-                    /bin/cp -p "$PREF_DOMAIN" "$SNAPSHOT/prefs/$CMUX_BUNDLE_ID.plist"
+                kv prefs_state "$state" > "$SNAPSHOT/prefs/state.env" || return 1
+                target=$path
+                if [ -L "$path" ] && [ -e "$path" ]; then
+                    target=$(resolved_path "$path") || return 1
+                    valid_path "$target"
+                    snapshot_verified_copy "$path" "$SNAPSHOT/prefs/link" "$SNAPSHOT/prefs/link.fingerprint" || return 1
+                    printf '%s\n' "$target" > "$SNAPSHOT/prefs/target.path" || return 1
                 fi
-                printf '%s\t%s\t%s\t%s\n' "$path" "$kind" "$bytes" "$([ "$state" = present ] && echo y || echo n)" >> "$SNAPSHOT/inventory.tsv"
+                snapshot_verified_copy "$target" "$SNAPSHOT/prefs/$CMUX_BUNDLE_ID.plist" "$SNAPSHOT/prefs/fingerprint" || return 1
+                printf '%s\t%s\t%s\t%s\n' "$path" "$kind" "$bytes" "$([ "$state" = present ] && echo y || echo n)" >> "$SNAPSHOT/inventory.tsv" || return 1
                 ;;
-            inventory) printf '%s\t%s\t%s\tn\n' "$path" "$kind" "$bytes" >> "$SNAPSHOT/inventory.tsv" ;;
+            inventory) printf '%s\t%s\t%s\tn\n' "$path" "$kind" "$bytes" >> "$SNAPSHOT/inventory.tsv" || return 1 ;;
         esac
     done < <(all_roots)
-    HOOK_PATH=$(find_hook)
-    [ -n "$HOOK_PATH" ] || HOOK_PATH=$ICON_DIR/reapply.sh
+    HOOK_PATH=$(find_hook) || return 1
+    if [ -z "$HOOK_PATH" ]; then
+        HOOK_PATH=$ICON_DIR/reapply.sh
+        if exists "$HOOK_PATH"; then HOOK_PATH=$ICON_DIR/reapply-icon.sh; fi
+        if exists "$HOOK_PATH" && ! is_spike_hook "$HOOK_PATH"; then
+            die 6 "Refusing to replace unrelated script: $HOOK_PATH"
+        fi
+    fi
     valid_path "$HOOK_PATH"
-    kv hook_path "$HOOK_PATH" > "$SNAPSHOT/hook/state.env"
+    kv hook_path "$HOOK_PATH" > "$SNAPSHOT/hook/state.env" || return 1
     for kind in bashrc script icon_dir; do
         case "$kind" in bashrc) path=$UPD_HOME/.bashrc ;; script) path=$HOOK_PATH ;; icon_dir) path=$ICON_DIR ;; esac
         state=absent
-        if exists "$path"; then state=present; clone_copy "$path" "$SNAPSHOT/hook/$kind"; fi
-        kv "${kind}_state" "$state" >> "$SNAPSHOT/hook/state.env"
-        fingerprint "$path" > "$SNAPSHOT/hook/$kind.fingerprint"
+        if exists "$path"; then state=present; fi
+        snapshot_verified_copy "$path" "$SNAPSHOT/hook/$kind" "$SNAPSHOT/hook/$kind.fingerprint" || return 1
+        kv "${kind}_state" "$state" >> "$SNAPSHOT/hook/state.env" || return 1
     done
-    fingerprint "$APP" > "$SNAPSHOT/app.fingerprint"
-    if [ -f "$SNAPSHOT/prefs/$CMUX_BUNDLE_ID.plist" ]; then
-        fingerprint "$SNAPSHOT/prefs/$CMUX_BUNDLE_ID.plist" > "$SNAPSHOT/prefs/fingerprint"
-    fi
-    kv runid "$RUNID" > "$SNAPSHOT/snapshot.ok"
-    log "Snapshot complete: $SNAPSHOT"
+    fingerprint "$APP" > "$SNAPSHOT/app.fingerprint" || return 1
+    # Compare all copies again after the last copy, before publishing snapshot.ok.
+    while IFS=$'\t' read -r id state rel; do
+        snapshot_root_matches "$id" "$rel" || return 1
+    done < "$SNAPSHOT/roots.tsv"
+    snapshot_prefs_match || return 1
+    for kind in bashrc script icon_dir; do
+        case "$kind" in bashrc) path=$UPD_HOME/.bashrc ;; script) path=$HOOK_PATH ;; icon_dir) path=$ICON_DIR ;; esac
+        same_fingerprint "$path" "$SNAPSHOT/hook/$kind.fingerprint" || return 1
+    done
+}
+snapshot_profile() {
+    local attempt
+    SNAPSHOT=$STATE/snapshots/$RUNID
+    for attempt in 1 2; do
+        if snapshot_profile_attempt; then
+            kv runid "$RUNID" > "$SNAPSHOT/snapshot.ok" || die 6 'Could not complete snapshot record.'
+            log "Snapshot complete: $SNAPSHOT"
+            return 0
+        fi
+        log "WARNING: snapshot copy differs from live data or could not be read (attempt $attempt)."
+        rm -rf "$SNAPSHOT" || die 6 'Could not remove incomplete snapshot.'
+    done
+    die 6 'Snapshot could not be verified after one retry; hook and app unchanged.'
 }
 ensure_icon() {
     mkdir -p "$ICON_DIR"
@@ -450,18 +630,28 @@ ensure_icon() {
         /bin/cp -p "$UPD_PACKAGE_DIR/cmux-spike.icns" "$ICNS"
     else log "WARNING: no bundled icon; place the pinned cmux-spike.icns at $ICNS"; fi
 }
+install_hook_script() {
+    local path=$1
+    mkdir -p "$(dirname "$path")"
+    /bin/cp -p "$UPD_PACKAGE_DIR/reapply-icon.sh" "$path.next-update-$$"
+    chmod 755 "$path.next-update-$$"
+    mv -f "$path.next-update-$$" "$path"
+    log "Version-aware hook installed: $path"
+}
 upgrade_hook() {
     ensure_icon
-    mkdir -p "$ICON_DIR/.next-nightly-update/lib" "$(dirname "$HOOK_PATH")"
+    mkdir -p "$ICON_DIR/.next-nightly-update/lib"
     /bin/cp -p "$UPD_PACKAGE_DIR/manifest.env" "$ICON_DIR/.next-nightly-update/manifest.env"
     /bin/cp -p "$UPD_PACKAGE_DIR/lib/common.sh" "$ICON_DIR/.next-nightly-update/lib/common.sh"
-    /bin/cp -p "$UPD_PACKAGE_DIR/reapply-icon.sh" "$HOOK_PATH.next-update-$$"
-    chmod 755 "$HOOK_PATH.next-update-$$"
-    mv -f "$HOOK_PATH.next-update-$$" "$HOOK_PATH"
+    install_hook_script "$HOOK_PATH"
+    if [ "$HOOK_PATH" != "$ICON_DIR/reapply.sh" ] && is_spike_hook "$ICON_DIR/reapply.sh"; then
+        install_hook_script "$ICON_DIR/reapply.sh"
+    fi
+    rm -f "$ICON_DIR/.last-check"
     if [ "$(field "$SNAPSHOT/hook/state.env" script_state)" = absent ]; then
         log "Optional shell rc line (not added): $(printf '%q' "$HOOK_PATH")"
     fi
-    log "Version-aware hook installed: $HOOK_PATH"
+    warn_other_hooks
 }
 permission_message() {
     log 'Allow this terminal under System Settings > Privacy & Security > App Management, or run from a terminal hosted by cmux.'

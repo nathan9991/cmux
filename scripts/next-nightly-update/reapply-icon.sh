@@ -37,6 +37,7 @@ refresh_dock() {
 if [ "$CHECK" = 0 ] && { [ ! -d "$APP" ] || [ ! -f "$ICNS" ]; }; then exit 0; fi
 STAMP=$ICON_DIR/.last-check
 icon_log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$ICON_DIR/reapply.log"; }
+if [ "$CHECK" = 0 ] && [ "$FORCE" = 0 ] && [ "$REFRESH_DOCK" = 0 ] && [ -f "$STAMP" ] && [ -n "$(find "$STAMP" -mmin -60 -print 2>/dev/null)" ]; then exit 0; fi
 GENERATION=$(generation "$APP") || exit 1
 case "$GENERATION" in next) METHOD=catalog-patch-next ;; legacy) METHOD=catalog-patch ;; missing) METHOD=none ;; *) exit 1 ;; esac
 legacy_applied() {
@@ -57,15 +58,8 @@ if [ "$CHECK" = 1 ]; then
     echo "generation=$GENERATION method=$METHOD applied=$APPLIED launch_approved=$LAUNCH_APPROVED"
     if [ "$APPLIED" = yes ]; then exit 0; else exit 1; fi
 fi
-# This gate precedes debounce and all writes except the deferral log. --force
-# and --refresh-dock cannot bypass first-launch safety, for either generation.
-if ! main_process_launch_approved "$APP" 2>/dev/null; then
-    icon_log "deferred: $APP main process not running from the current bundle (Gatekeeper first-launch safety)" 2>/dev/null || :
-    exit 0
-fi
-if [ "$FORCE" = 0 ] && [ "$REFRESH_DOCK" = 0 ] && [ -f "$STAMP" ] && [ -n "$(find "$STAMP" -mmin -60 -print 2>/dev/null)" ]; then exit 0; fi
 if [ "$(sha256 "$ICNS")" != "$CMUX_SPIKE_ICNS_SHA256" ]; then
-    touch "$STAMP"; icon_log 'FAILED: icns sha256 mismatch; icon not applied'
+    icon_log 'FAILED: icns sha256 mismatch; icon not applied'
     exit 1
 fi
 # Forced already-applied runs preserve timestamps too (installer idempotence).
@@ -74,11 +68,30 @@ if applied; then
     refresh_dock
     exit 0
 fi
+# Only a pending patch needs launch approval. --force bypasses debounce only.
+if ! main_process_launch_approved "$APP" 2>/dev/null; then
+    icon_log "deferred: $APP main process not running from the current bundle (Gatekeeper first-launch safety)" 2>/dev/null || :
+    exit 0
+fi
 # Failed attempts are debounced too; App Management can deny the bundle write.
 touch "$STAMP"
+resource_temp() {
+    # macOS can interrupt mkstemp while a replaced bundle is being assessed.
+    # Retry EINTR only; permissions and other errors remain genuine failures.
+    local attempt diagnostic
+    for attempt in 1 2 3; do
+        if diagnostic=$(mktemp "$1" 2>&1); then
+            printf '%s\n' "$diagnostic"
+            return 0
+        fi
+        case "$diagnostic" in *': Interrupted system call') ;; *) break ;; esac
+    done
+    printf '%s\n' "$diagnostic" >&2
+    return 1
+}
 patch_catalog() (
     local resources=$APP/Contents/Resources temp expression
-    temp=$(mktemp "$resources/.spike-catalog.XXXXXX") || exit 1
+    temp=$(resource_temp "$resources/.spike-catalog.XXXXXX") || exit 1
     trap 'rm -f "$temp"' EXIT
     /bin/cp -p "$resources/Assets.car" "$temp" || exit 1
     expression='s/AppIcon-Nightly/AppIcon-Xightly/g'
@@ -91,18 +104,21 @@ patch_catalog() (
 )
 replace_icns() (
     local destination=$APP/Contents/Resources/$1.icns temp
-    temp=$(mktemp "$APP/Contents/Resources/.spike-icon.XXXXXX") || exit 1
+    temp=$(resource_temp "$APP/Contents/Resources/.spike-icon.XXXXXX") || exit 1
     trap 'rm -f "$temp"' EXIT
     /bin/cp -p "$ICNS" "$temp" || exit 1
     if [ -f "$destination" ]; then chmod "$(stat -f %Lp "$destination")" "$temp" || exit 1; fi
     /bin/mv -f "$temp" "$destination"
 )
-patch_catalog 2>/dev/null || :
+if PATCH_ERROR=$(patch_catalog 2>&1); then :
+else icon_log "FAILED catalog replacement: $PATCH_ERROR"; fi
 if [ "$GENERATION" = next ]; then
-    replace_icns AppIcon-Nightly 2>/dev/null || :
+    if PATCH_ERROR=$(replace_icns AppIcon-Nightly 2>&1); then :
+    else icon_log "FAILED icon replacement: $PATCH_ERROR"; fi
 else
     for name in AppIcon-Nightly AppIconDark AppIconLight; do
-        replace_icns "$name" 2>/dev/null || :
+        if PATCH_ERROR=$(replace_icns "$name" 2>&1); then :
+        else icon_log "FAILED $name replacement: $PATCH_ERROR"; fi
     done
 fi
 if ! applied; then

@@ -92,7 +92,7 @@ SH
 }
 
 T18() {
-    local line prefix suffix path expected missing first
+    local line prefix suffix path expected missing first referenced
     # HOME differs deliberately: both supported expansions must use CMUX_UPD_HOME.
     local HOME=$CASE_DIR/ignored-home
     mkdir -p "$HOME"
@@ -113,12 +113,17 @@ T18() {
         case "$path" in *'/Users/'*) expected='/Users/cmux-updater-missing/Library/Application Support/cmux-spike-icon/reapply.sh' ;;
             *) expected=$CMUX_UPD_HOME/Library/Application\ Support/cmux-spike-icon/reapply.sh ;;
         esac
+        referenced=$expected
+        # Parsing accepts an absolute reference, but discovery only selects an
+        # existing Spike hook. A missing reference falls back to the real hook.
+        if [ ! -f "$expected" ]; then expected=$ICON_DIR/reapply.sh; fi
         for prefix in '' 'bash ' '/bin/bash ' 'source ' '. ' \
             "[ -f $path ] && " "[ -f $path ] && bash " \
             "test -f $path && source " "[[ -f $path ]] && . "; do
             for suffix in '' ' --force' ' &' ' >/dev/null 2>&1 &' '&>/dev/null' ' --force > /dev/null'; do
                 line=$prefix$path$suffix
                 printf '%s\n' "$line" > "$CMUX_UPD_HOME/.bashrc"
+                assert test "$(hook_references "$CMUX_UPD_HOME/.bashrc")" = "$referenced"
                 assert test "$(find_hook)" = "$expected"
             done
         done
@@ -131,7 +136,7 @@ T18() {
         "$ICON_DIR/reapply.sh" "$missing" "$first" "$ICON_DIR/reapply.sh" > "$CMUX_UPD_HOME/.bashrc"
     assert test "$(find_hook)" = "$first"
     rm "$first" "$ICON_DIR/reapply.sh"
-    assert test "$(find_hook)" = "$missing"
+    assert test -z "$(find_hook)"
     # Shell expressions are data, never evaluated or expanded beyond HOME/tilde.
     cat > "$CMUX_UPD_HOME/.bashrc" <<'RC'
   # "$HOME/Library/Application Support/cmux-spike-icon/reapply.sh"

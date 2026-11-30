@@ -7,6 +7,7 @@ T22() {
     for kind in relative bare; do
         setup_case "T22/$kind"
         if [ "$kind" = relative ]; then
+            process_test_bundle "$CASE_DIR/vendor-legacy.app"
             directory=$APP; argv0=Contents/Resources/bin/cmux
         else
             directory=$HOME/Library/Application\ Support/cmux-tui/host-exe/test
@@ -23,7 +24,10 @@ T22() {
         expect 0 install
         load_state
         # The install replaced the app; seed the NEXT clone too for rollback.
-        if [ "$kind" = relative ]; then prepare_sleep "$directory/$argv0"; fi
+        if [ "$kind" = relative ]; then
+            process_test_bundle "$CASE_DIR/vendor-next.app"
+            prepare_sleep "$directory/$argv0"
+        fi
         inspect "$APP" > "$CASE_DIR/next.before"
         start_relative_process "$directory" "$argv0" "$executable"
         expect 75 rollback

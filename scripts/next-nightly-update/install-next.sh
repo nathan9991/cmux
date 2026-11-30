@@ -35,7 +35,7 @@ detect_app
 if [ "$DRY_RUN" = 1 ]; then
     log "PLAN: generation=$GENERATION version=$VERSION app=$APP"
     log "Verify artifact ${DMG:-$STATE/downloads/$CMUX_NEXT_DMG_NAME} (sha256 $CMUX_NEXT_DMG_SHA256), require 3 GB free; stage and verify pristine $CMUX_NEXT_VERSION."
-    log 'Check running processes, snapshot app data and hook, upgrade the hook, rename the old app to backups, swap the staged app, record rollback state.'
+    log 'Check running processes, snapshot app data and hook, rename the old app to backups, swap the staged app, upgrade the hook, record rollback state.'
     log "stage_only=$STAGE_ONLY; icon deferred until first launch; no writes, lock, download, mount, or log in dry-run."
     report_roots
     log "Hook: $(find_hook); icon directory: $ICON_DIR"
@@ -174,8 +174,6 @@ PIDS=$(running_pids) || die 6 'Cannot inspect running processes; refusing to sna
 [ -d "$APPS_DIR" ] || die 5 "Applications directory is missing: $APPS_DIR"
 if [ "$(stat -f %d "$APPS_DIR")" != "$(stat -f %d "$STATE")" ]; then die 5 'APPS_DIR and STATE must be on the same volume for atomic renames.'; fi
 snapshot_profile
-HOOK_PENDING=1
-upgrade_hook
 PIDS=$(running_pids) || die 6 'Cannot inspect running processes; refusing to swap.'
 [ -z "$PIDS" ] || block_running 'STAGED: an app started after the snapshot; re-run to take a fresh snapshot.' "$PIDS" "$RERUN"
 BACKUP=$STATE/backups/$RUNID/$CMUX_APP_NAME
@@ -208,7 +206,10 @@ if [ "$SWAPPED" != 1 ]; then
     die 5 'Swap failed; old app restored. Snapshot and staged app retained.'
 fi
 SWAP_PENDING=0
+HOOK_PENDING=1
+upgrade_hook
 HOOK_PENDING=0
+if [ "$HAD_APP" = 1 ]; then unregister_app "$BACKUP"; fi
 register_app "$APP"
 kv completed_at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" >> "$STATE/records/$RUNID.env"
 cp -p "$STATE/records/$RUNID.env" "$STATE/state.env.tmp"

@@ -15,7 +15,18 @@ prepare_sleep() {
     chmod 755 "$temporary"
     /usr/bin/codesign -s - --force "$temporary"
     mv "$temporary" "$executable"
-    "$executable" 0
+    bounded 10 "$executable" 0
+}
+process_test_bundle() {
+    # Executing an ad hoc helper inside the vendor-signed fixture can stall in
+    # macOS assessment before the test reaches process detection. Only bundle
+    # identity and path are relevant here; retain the vendor copy as input.
+    local saved=$1 next=0
+    if [ -d "$APP/Contents/Frameworks/CmuxNextApp.framework" ]; then next=1; fi
+    mv "$APP" "$saved"
+    mkdir -p "$APP/Contents"
+    cp -p "$saved/Contents/Info.plist" "$APP/Contents/Info.plist"
+    if [ "$next" = 1 ]; then mkdir -p "$APP/Contents/Frameworks/CmuxNextApp.framework"; fi
 }
 wait_for_argv() {
     local expected=$1 attempt=0 actual
@@ -32,7 +43,7 @@ wait_for_argv() {
     return 1
 }
 assert_mapped_executable() {
-    /usr/sbin/lsof -nP -a -p "$DUMMY_PID" -d txt -F in > "$CASE_DIR/mapping.txt"
+    bounded 15 /usr/sbin/lsof -nP -a -p "$DUMMY_PID" -d txt -F in > "$CASE_DIR/mapping.txt"
     python3 -I - "$CASE_DIR/mapping.txt" "$1" <<'PY'
 from pathlib import Path
 import sys

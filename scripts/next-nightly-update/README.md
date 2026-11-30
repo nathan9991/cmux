@@ -45,11 +45,17 @@ NEXT app, both install and rollback say:
 > Quit cmux NIGHTLY and end its terminal sessions: press Shift-Cmd-P (command palette), run "Quit and End Sessions, Keep Layout", wait ~40 s, then run:
 
 For a legacy app, Cmd-Q is enough. Both tools report blocking pids without killing
-them. Detection matches only the start of argv[0], preserving spaces in paths,
+them. Detection matches the start of argv[0], preserving spaces in paths,
 anywhere under `APPS_DIR/cmux NIGHTLY.app/` (including `Contents/Resources/bin/`
 helpers such as cmux-tui, acpmux and optchat-chief), or under
 `HOME/Library/Application Support/cmux-tui/host-exe/` (terminal hosts).
-Arguments merely mentioning those paths do not count. The shared exit-75
+Arguments merely mentioning those paths do not count. Both tools also inspect
+executable mappings with one `/usr/sbin/lsof -nP -w -F pn -d txt` scan, so relative
+or bare argv[0] names cannot hide a running helper. Every lsof invocation has a
+ten-second deadline; a timeout fails closed just like an inspection error. A running
+`gui/UID/com.cmuxterm.app.nightly.server` or `.launch-preread` launchd service
+also blocks the operation. If lsof is unavailable or errors, the operation
+fails closed with exit 6. The shared exit-75
 guidance is editable as `RUNNING_QUIT_MESSAGE` and `LEGACY_RUNNING_QUIT_MESSAGE`
 in `lib/common.sh`.
 Staging is safe while it is running; snapshots and swaps wait until it has quit.
@@ -74,8 +80,9 @@ It never detaches another mount to resolve this error.
 
 `--no-icon` is a compatibility no-op: installation always leaves the staged and
 installed bundle pristine. The already-installed NEXT path still calls the icon
-tool, which defers until the current main process is running. Hook upgrade and
-recovery data are prepared during installation. If no icon exists in
+tool, which defers until the current main process is running. Recovery data is
+prepared before the swap; hook upgrade and backup unregistration run only after
+the swap succeeds. A failed swap leaves the hook, debounce stamp and HOME intact. If no icon exists in
 the icon directory or package, installation warns and keeps the stock icon.
 A differing existing icon is preserved; reapply refuses to use it.
 
@@ -103,14 +110,32 @@ listed in the install summary and state file. A rollback displaces the current
 app and changed data into `STATE/rollback-displaced/<runid>/`. Snapshot copies
 remain intact. Data created since the snapshot is preserved in that displaced
 directory, rather than discarded. Repeated rollback with a matching app,
-profile, preferences and hook reports `already rolled back`.
+profile, preferences and hook completes the transaction. Completion writes
+`rolled_back_at` to its run record. A later rollback of that run prints
+`already rolled back at <time>` and exits 0 without writes, even if the old app
+has since created new data. Use `--force` to deliberately restore that snapshot
+again; current changed data is still displaced and preserved.
+
+Rollback attempts the app, preferences, hook and then every profile root in
+that order. A failed step does not prevent the remaining steps from running.
+The summary lists failures, returns exit 5 and leaves the run incomplete; fix
+the reported permission or filesystem issue and rerun to finish the restore.
+
+A `--from-backup` copy has a new file identity. If its non-strict
+`codesign --verify --deep` fails, rollback prints a warning: macOS 26.1 Gatekeeper
+can reject a never-launched copy with a broken resource seal as “damaged and
+can't be opened”. Reinstall the old official nightly pristine, launch it once,
+then let the hook re-patch its icon. The source backup is left untouched.
 
 If App Management prevents a rename, allow the terminal under **System Settings
 > Privacy & Security > App Management**, or run from a terminal hosted by cmux.
 The tools never change this permission. State and applications must reside on
 the same volume so each app move is a rename. A failed second rename restores
 the old app. Keep the state directory: it contains the app backups and recovery
-records.
+records. After moving an app out of the applications directory, both tools
+unregister its new backup/displaced path with `lsregister -u` on a best-effort
+basis, then register the installed/restored app. `CMUX_UPD_NO_LSREGISTER=1`
+skips both operations.
 
 ## Profile and hook records
 
@@ -118,10 +143,20 @@ Each install transaction has `snapshots/<runid>/snapshot.ok`, written last.
 `roots.tsv` maps root ids to relative home paths and present/absent state;
 `fingerprints/` contains sorted relative paths, modes, types and file sizes,
 plus SHA-256 for files smaller than 50 MiB. Larger files use size only.
-Symlinks are fingerprinted by their target strings without following them,
-including dangling links. Copies use `cp -cRp` without `-L`, preserving symlinks,
-xattrs and modes. The fallback uses ditto for files/directories and `cp -PRp`
-for a root symlink, because ditto follows symlinks supplied as source arguments.
+Sockets, FIFOs and other special nodes are excluded from both the copy and its
+fingerprint. Directory snapshots use pax-format tar with an explicit member list
+without recursion, preserving nanosecond file mtimes, modes, xattrs and links; ditto never traverses a profile
+directory containing FIFOs. Files and links use `cp`, with cloning when available.
+Fingerprints are computed from the saved copies, then compared with the live
+trees before `snapshot.ok` is written. A mismatch retries the snapshot once;
+a second failure exits 6 before upgrading the hook or swapping the app.
+
+Nested symlinks and dangling links are copied and fingerprinted as link strings.
+When a root itself is a symlink to existing content, its resolved target path,
+content and fingerprint are saved separately in `targets/` and
+`target-fingerprints/`. Rollback restores that content at the original target
+path, preserves its changed content in `rollback-displaced`, and keeps the
+original root link.
 If NEXT moves a legacy file or directory into a cmux-next root and leaves a
 symlink behind, rollback displaces the link and restores the original real
 file/directory. The NEXT target data stays in place.
@@ -155,7 +190,9 @@ are never snapshotted or restored, and rollback lists those left in place:
 
 Preferences use the file at
 `HOME/Library/Preferences/com.cmuxterm.app.nightly.plist` directly. The snapshot
-copies it with `cp -p`, preserving its bytes and metadata. When preferences
+copies its bytes and metadata. A symlinked plist gets an independent target
+copy plus the original link; rollback restores the target in place and keeps
+the link. When ordinary file preferences
 differ, rollback copies the current plist with `cp -p` into the displaced
 directory, unlinks the current plist, then restores the snapshot with `cp -p`.
 An absent snapshot leaves the current path absent; an absent current file needs
@@ -169,7 +206,11 @@ WebKit, Saved Application State, Containers, Group Containers, Logs and
 LaunchAgents, plus `~/.cmux*`, `~/.config/cmux` and names starting with `cmux`
 (case insensitive) under `~/.local/state/`. Extra entries are snapshotted
 only when their name contains `nightly`; caches and the explicit NEXT roots
-remain inventory only. Stable
+remain inventory only. Everything under `Library/Containers` and
+`Library/Group Containers` is always inventory only (`snapshotted=n`), even if
+its name contains `nightly` or an older record included it. Those trees are never
+snapshotted, displaced or restored; root links resolving into them are also
+inventory only. Stable
 `com.cmuxterm.app` data is inventoried and never changed. The shared `cmux` and
 `.config/cmux` roots are explicitly included by the migration contract.
 
@@ -180,10 +221,18 @@ paths (including `/Users/NAME/...`) with quotes or backslash-escaped spaces.
 Calls can use a test-and-run guard, `bash`, `source` or `.`, followed by arguments,
 `&` or redirects to `/dev/null`. Commented-out lines are ignored. Only HOME and
 a leading tilde expand, using `CMUX_UPD_HOME`; other variables and shell code
-are never evaluated. With multiple candidates, the first existing file wins;
-if none exists, the first candidate is recorded.
-The installer does not edit `.bashrc`. If no hook is found, it installs
-`ICON_DIR/reapply.sh` and prints an optional rc line. The replacement resolves
+are never evaluated. Only scripts identifying the Spike hook by containing both
+`cmux-spike-icon` and `AppIcon-Xightly` are eligible (including this successor).
+The first eligible `.bashrc` candidate is selected; unrelated scripts are never
+modified. An existing eligible `ICON_DIR/reapply.sh` is always upgraded too,
+even when `.bashrc` points elsewhere. Upgrade removes `.last-check` so an old
+hook's debounce cannot delay the new one; the snapshot keeps the original stamp.
+References to other `reapply*.sh` scripts in `.bash_profile`, `.profile`, `.zshrc`
+and `.zprofile` generate warnings on stdout and in the install log.
+The installer does not edit shell rc files. If no hook is found, it installs
+`ICON_DIR/reapply.sh` and prints an optional rc line. If that name is occupied
+by an unrelated script, it uses `ICON_DIR/reapply-icon.sh`, or refuses if that
+name is occupied too. The replacement resolves
 its library and manifest from `ICON_DIR/.next-nightly-update/`, so removing the
 original package does not break it.
 
@@ -211,11 +260,15 @@ cd "$HOME/Downloads/cmux-next-update"
 
 For either app generation, patching requires a process whose argv[0] is exactly
 `APP/Contents/MacOS/cmux`, followed by a space or end of line in
-`ps -axww -o pid=,command=`. Its `LC_ALL=C ps -o lstart= -p PID` start time must
-be at least the executable's `stat -f %c` ctime. Paths merely mentioned as
+`ps -axww -o pid=,command=`. For that pid,
+`/usr/sbin/lsof -nP -a -p PID -d txt -F in` must report that exact executable
+path with an inode matching `stat -f %i` of the file on disk. Missing or failing
+lsof, including a ten-second timeout, defers the patch. Paths merely mentioned as
 arguments, similarly named executables and `Contents/Resources/bin` helpers do
 not count. Helpers can outlive a Sparkle bundle swap; an old main process also
-cannot authorize patching a replacement with a newer executable ctime. There
+cannot authorize patching a replacement whose executable has a different inode.
+Changes to the running executable's timestamps, modes or xattrs do not revoke
+approval while its identity remains the same. There
 is no environment override for this check.
 
 Without that proof, the tool exits 0 and appends one line to
@@ -279,20 +332,30 @@ The same first-launch guard and atomic resource writes apply. Rollback restores
 the original old app and hook, recording the restored app's non-strict signature
 result without requiring it to pass.
 
-The hook checks the pinned icon hash and re-reads the applied icon state. Normal
-invocations are silent when the app or icon is missing. Once the main-process
-proof passes, attempts are debounced for 60 minutes; `--force` bypasses that
-debounce. Ordinary already-applied checks refresh an expired stamp; forced
-already-applied runs preserve it. Failed writes or icon-hash validation are
-debounced too. Sparkle replaces the app with a pristine bundle, which must be
-launched before the hook can reapply Spike.
+The hook checks the pinned icon hash and re-reads the applied icon state. Atomic
+resource replacement retries temporary-file creation up to three times only for
+`Interrupted system call` (EINTR), which can occur on a freshly replaced bundle.
+Other errors are retained in `reapply.log`; failed verification still exits 1. Normal
+invocations are silent when the app or icon is missing. Before main-process
+proof is needed, a recent debounce stamp exits immediately without generation
+or process inspection and without writes. The interval is 60 minutes; `--force`
+bypasses that debounce. After generation detection, already-applied bundles
+return without lsof; only a pending patch performs the per-pid approval check.
+The hook never uses the installer's broad process/mapping/service discovery.
+Ordinary already-applied checks refresh an expired stamp; forced already-applied
+runs preserve it. Failed bundle writes are debounced too. Sparkle replaces the
+app with a pristine bundle, which must be launched before the hook can reapply Spike.
 
-The Dock keeps a sticky per-user icon cache that neither `lsregister -f` nor a
-Dock restart alone refreshes. If it still shows the stock icon after patching,
+The supplied VM observations showed Finder following the bundle icon, while the
+Dock kept a per-user icon cache: after installation it could show the old cached
+Spike, then a blank tile after an appearance change. Neither `lsregister -f` nor
+a Dock restart alone refreshed it. If the Dock shows a stale, stock or blank tile,
 `--refresh-dock` fixes it once by removing
 `$(getconf DARWIN_USER_CACHE_DIR)com.apple.dock.iconcache` and restarting the Dock.
-This explicit flag requires launch approval and a successfully applied/verified
-icon, bypasses debounce, and cannot be combined with `--check`. Installation,
+This explicit, user-initiated flag requires a successfully applied/verified
+icon (and launch approval if a patch is pending), bypasses debounce, and cannot
+be combined with `--check`. In the VM, this fixed the Dock once; Spike then
+persisted in light and dark appearances and across updates. Installation,
 rollback and the default hook never request it.
 
 ## Paths and exit codes
@@ -304,7 +367,8 @@ rollback and the default hook never request it.
 | `CMUX_UPD_STATE_DIR` | `$CMUX_UPD_HOME/Library/Application Support/cmux-next-update` |
 | `CMUX_UPD_ICON_DIR` | `$CMUX_UPD_HOME/Library/Application Support/cmux-spike-icon` |
 | `CMUX_UPD_DMG_URL` | Pinned manifest URL |
-| `CMUX_UPD_NO_LSREGISTER=1` | Skip every LaunchServices registration |
+| `CMUX_UPD_NO_LSREGISTER=1` | Skip every LaunchServices registration and unregistration |
+| `CMUX_UPD_LSREGISTER` | Test-only executable override; default `/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister` |
 | `CMUX_UPD_DOCK_CACHE` | `$(getconf DARWIN_USER_CACHE_DIR)com.apple.dock.iconcache`; used only with `--refresh-dock` |
 | `CMUX_UPD_KILLALL_DOCK_CMD` | Unset; tests supply an executable path to replace the Dock restart (invoked without arguments) |
 
@@ -321,7 +385,7 @@ live or ambiguous owners are refused. Failure to inspect processes fails closed.
 | 2 | Usage error |
 | 3 | Artifact verification/download/free-space failure |
 | 4 | App verification/staging failure |
-| 5 | Swap/permission failure; previous app preserved |
+| 5 | Swap/permission failure or incomplete rollback; see the failure summary and preserved data |
 | 6 | Unexpected state, incomplete snapshot or lock conflict |
 | 75 | App/background host running; quit fully including terminal sessions and rerun |
 
@@ -396,7 +460,8 @@ refresh after application and on an already-applied run, bypassing debounce,
 no refresh without the flag or after failed validation, and no restart commands in the automatic entrypoints. It never
 touches the real Dock. T18 sources the common functions against synthetic rc
 files covering path spellings, guards, command wrappers, arguments, redirects,
-comments, candidate ordering and no match. T19 rejects Command Line Tools shims
+comments, candidate ordering and no match. Parsing a missing absolute reference
+is checked separately from selecting an existing eligible Spike hook. T19 rejects Command Line Tools shims
 throughout the shipped scripts and checks arm64 detection against a cloned
 system executable, a shell script and a missing file. T17–T19 need no external
 fixtures or DMG mounts and run even when the integration fixtures are missing.
@@ -404,7 +469,11 @@ T3 checks that corrupt supplied DMGs survive hash and size rejection, with
 expected/actual diagnostics, while corrupt managed partial downloads are removed.
 T20 checks the missing-file diagnostic and exit 3. T21 checks a relative `--dmg`
 path containing a space and executes the printed exit-75 rerun command from a
-different working directory.
+different working directory. T22 uses small bundles with the fixture identity
+and generation to test relative helper argv[0], retaining the original vendor
+bundles separately. This avoids executing an ad hoc helper inside an invalidated
+vendor-signed bundle during process-test setup. Dummy startup probes have a
+ten-second deadline, and mapping assertions have a deadline too.
 
 Fixture overrides: `CMUX_TEST_OLD_APP`, `CMUX_TEST_DMG`, `CMUX_TEST_ICNS`,
 `CMUX_TEST_HOOK`. Defaults are the paths supplied for this implementation.
@@ -418,25 +487,30 @@ for a normal installation.
 
 ## Validation on this checkout
 
-Round 5 DMG and process-dependent verification is delegated to the supervisor's
-T1–T18 run; this execution sandbox cannot attach DMGs or inspect processes.
-The focused helper regression failed before the repair with
-`FAIL icon-patched stage accepted before first launch`, then passed with zero
-permitted stage differences. No commits were made.
+Round 7c repairs the round 7b timestamp-copy regressions (T5, T7, T11, T25,
+T38, T39), interrupted icon temporary-file creation (T9, T10, T37), and T22's
+process fixture. T18 now distinguishes parsing from eligible-hook discovery.
+Group 2 (T26–T28, T32–T34, T36) is unchanged. No commits were made.
 
-`/bin/bash scripts/next-nightly-update/tests/run.sh T18` passed: **1 PASS,
-0 FAIL, 0 SKIP**, including Bash 3.2 syntax, ShellCheck and focused helper checks.
-The helpers cover pristine-stage equality (rejecting icon patches, extra entries
-and same-size corruption of large files), symlinks, preference snapshots and
-exit-75 guidance. The localization audit found zero changed catalog keys and
-zero parity errors across 11 catalogs. `python3 scripts/verify-local.py` passed
-all 16 executed checks on the completed implementation; Swift parsing was
-skipped because no Swift files changed. The earlier run was discarded because
-source files changed during execution.
+The supervisor runs the DMG and real process/mapping suite. This editing sandbox
+cannot attach DMGs or inspect host processes; it does not establish those cases
+as passing. Focused checks cover pax timestamp preservation, IPC exclusion,
+hook parsing, mocked process identity and timeout handling, and atomic icon
+replacement across two copies of a bundle. The icon reproduction uses a test
+sleep executable and a stubbed approval predicate, and exposed `mktemp` returning
+EINTR on the second bundle before the fix. The same reproduction passes after
+retrying EINTR. Original resource descriptors retain their old bytes.
 
-The macOS 26.1 Gatekeeper/launch/Sparkle observations above are the supplied VM
-evidence, not live-app tests run by this editing agent.
+Bash 3.2 syntax, ShellCheck, the no-CLT scanner, helper checks and T18 pass.
+The default repository preflight attempts to parse Swift in supervisor-generated
+DMG fixtures and fails on their interpreted sidebar files; no Swift source changed.
+Scoped verification with `--affected HEAD --swift-stdin0` and empty stdin passes
+all 16 executed checks. The failed-swap reproduction preserves HOME exactly, and
+symlink target metadata survives partial rollback, retry and `--force`.
+Localization review covers the English CLI messages and README; these standalone
+tools have no translated catalogs. The audit found no changed keys and no parity
+errors in 11 catalogs.
 
-Localization review covers the English CLI messages and this README; these
-standalone shell tools have no translated catalogs. No app was launched and
-no real Dock or preferences-service operation was performed during this round.
+The macOS 26.1 Gatekeeper/launch/Sparkle/Dock observations above are supplied VM
+evidence, not live-app tests run by this editing agent. No real cmux app, Dock,
+LaunchServices or preferences-service mutation was performed.
