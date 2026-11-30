@@ -1,5 +1,8 @@
 #!/bin/bash
 # Each test runs in a fresh bash 3.2 process; fixture bundles are clone-only inputs.
+# T19: shipped scripts never invoke CLT shims (static, no external fixtures).
+# T20: a missing user --dmg reports "not found" and exits 3.
+# T21: the exit-75 rerun command resolves a relative --dmg for another cwd.
 set -eu
 set -o pipefail
 TEST_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -254,8 +257,26 @@ T2() {
 T3() {
     cp -c "$CMUX_TEST_DMG" "$CASE_DIR/bad.dmg"
     printf corrupt | dd of="$CASE_DIR/bad.dmg" bs=1 conv=notrunc 2>/dev/null
+    cp -c "$CASE_DIR/bad.dmg" "$CASE_DIR/bad.before.dmg"
     expect 3 /bin/bash "$PACKAGE_DIR/install-next.sh" --dmg "$CASE_DIR/bad.dmg"
-    assert test ! -e "$CASE_DIR/bad.dmg"
+    assert test -f "$CASE_DIR/bad.dmg"
+    cmp "$CASE_DIR/bad.before.dmg" "$CASE_DIR/bad.dmg"
+    assert grep -Fq "$CMUX_NEXT_DMG_SHA256" "$CASE_DIR/command.out"
+    assert grep -Fq "$(sha256 "$CASE_DIR/bad.before.dmg")" "$CASE_DIR/command.out"
+    assert grep -Eiq 'expected' "$CASE_DIR/command.out"
+    assert grep -Eiq 'actual' "$CASE_DIR/command.out"
+    assert_old
+    inspect "$HOME" > "$CASE_DIR/home.after"; cmp "$CASE_DIR/home.before" "$CASE_DIR/home.after"
+    # Size rejection must preserve user input too, before hashing or mounting it.
+    printf 'short user DMG\n' > "$CASE_DIR/short.dmg"
+    cp -c "$CASE_DIR/short.dmg" "$CASE_DIR/short.before.dmg"
+    expect 3 /bin/bash "$PACKAGE_DIR/install-next.sh" --dmg "$CASE_DIR/short.dmg"
+    assert test -f "$CASE_DIR/short.dmg"
+    cmp "$CASE_DIR/short.before.dmg" "$CASE_DIR/short.dmg"
+    assert grep -Fq "$CMUX_NEXT_DMG_SIZE" "$CASE_DIR/command.out"
+    assert grep -Fq "$(stat -f %z "$CASE_DIR/short.before.dmg")" "$CASE_DIR/command.out"
+    assert grep -Eiq 'expected' "$CASE_DIR/command.out"
+    assert grep -Eiq 'actual' "$CASE_DIR/command.out"
     assert_old
     inspect "$HOME" > "$CASE_DIR/home.after"; cmp "$CASE_DIR/home.before" "$CASE_DIR/home.after"
     # A full-length corrupt partial exercises final hash checking without Range support.
@@ -626,17 +647,60 @@ T16() {
     expect 0 install
 }
 
+T20() {
+    local missing=$CASE_DIR/missing.dmg
+    assert test ! -e "$missing"
+    expect 3 /bin/bash "$PACKAGE_DIR/install-next.sh" --dmg "$missing"
+    assert grep -Fiq 'not found' "$CASE_DIR/command.out"
+    assert grep -Fq "$missing" "$CASE_DIR/command.out"
+    assert_old
+    inspect "$HOME" > "$CASE_DIR/home.after"; cmp "$CASE_DIR/home.before" "$CASE_DIR/home.after"
+}
+
+T21() {
+    # Include a space to exercise the shell quoting in the printed command too.
+    local input_dir=$CASE_DIR/input rerun
+    mkdir -p "$input_dir" "$CASE_DIR/other-cwd"
+    cp -c "$CMUX_TEST_DMG" "$input_dir/relative input.dmg"
+    start_dummy "$APP/Contents/MacOS/cmux"
+    (cd "$input_dir"; expect 75 /bin/bash "$PACKAGE_DIR/install-next.sh" --dmg './relative input.dmg')
+    assert test -f "$STATE/staged/$CMUX_NEXT_BUILD/staged.ok"
+    assert test ! -d "$STATE/snapshots"
+    assert_old
+    inspect "$HOME" > "$CASE_DIR/home.after"; cmp "$CASE_DIR/home.before" "$CASE_DIR/home.after"
+    # Read, but do not execute, the command while checking its argument boundaries.
+    rerun=$(python3 -I - "$CASE_DIR/command.out" "$PACKAGE_DIR/install-next.sh" "$input_dir/relative input.dmg" <<'PY'
+from pathlib import Path
+import shlex
+import sys
+
+lines = [line for line in Path(sys.argv[1]).read_text().splitlines() if line.startswith('/bin/bash ')]
+assert len(lines) == 1, f'Expected one rerun command, got {lines!r}'
+args = shlex.split(lines[0])
+assert len(args) == 4 and args[:3] == ['/bin/bash', sys.argv[2], '--dmg'], args
+assert Path(args[3]).is_absolute(), f'Rerun --dmg must be absolute: {args[3]!r}'
+assert Path(args[3]).resolve() == Path(sys.argv[3]).resolve(), args
+print(lines[0])
+PY
+    )
+    stop_dummy
+    # Execute the exact printed command with the same sandbox environment.
+    (cd "$CASE_DIR/other-cwd"; expect 0 /bin/bash -c "$rerun")
+    assert test "$(generation "$APP")" = next
+    assert_pristine_install
+}
+
 # shellcheck source=unit-cases.sh
 . "$TEST_DIR/unit-cases.sh"
 if [ "${1:-}" = --case ]; then
-    case "$2" in T17|T18) setup_unit_case "$2" ;; *) setup_case "$2" ;; esac
+    case "$2" in T17|T18|T19) setup_unit_case "$2" ;; *) setup_case "$2" ;; esac
     "$2"
     exit 0
 fi
-if [ "$#" = 0 ]; then set -- T1 T2 T3 T4 T5 T6 T7 T8 T9 T10 T11 T12 T13 T14 T15 T16 T17 T18; fi
+if [ "$#" = 0 ]; then set -- T1 T2 T3 T4 T5 T6 T7 T8 T9 T10 T11 T12 T13 T14 T15 T16 T17 T18 T19 T20 T21; fi
 NEEDS_FIXTURES=0
 for TEST in "$@"; do
-    case "$TEST" in T17|T18) ;; T[1-9]|T1[0-6]) NEEDS_FIXTURES=1 ;; *) echo "Unknown test: $TEST"; exit 2 ;; esac
+    case "$TEST" in T17|T18|T19) ;; T[1-9]|T1[0-6]|T20|T21) NEEDS_FIXTURES=1 ;; *) echo "Unknown test: $TEST"; exit 2 ;; esac
 done
 PARSE_FAILED=0
 while IFS= read -r SCRIPT; do /bin/bash -n "$SCRIPT" || PARSE_FAILED=1; done < <(find "$PACKAGE_DIR" -path '*/.work.*' -prune -o -name '*.sh' -type f -print)
@@ -674,7 +738,7 @@ if [ "$NEEDS_FIXTURES" = 1 ] && [ "$MISSING" = 0 ]; then
 fi
 PASS=0; FAIL=0; SKIP=0
 for TEST in "$@"; do
-    case "$TEST" in T17|T18) ;; *)
+    case "$TEST" in T17|T18|T19) ;; *)
         if [ "$MISSING" = 1 ]; then
             echo "$TEST SKIP: REQUIRED FIXTURES ABSENT"; SKIP=$((SKIP + 1)); continue
         fi ;;

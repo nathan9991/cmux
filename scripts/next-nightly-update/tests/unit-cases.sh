@@ -145,3 +145,9 @@ RC
     rm "$CMUX_UPD_HOME/.bashrc"
     assert test -z "$(find_hook)"
 }
+
+T19() {
+    python3 -I "$TEST_DIR/check-clt-tools.py" "$PACKAGE_DIR"
+    # Architecture-only unit coverage is deferred until its helper exists:
+    # verify_next also requires a signed, notarized bundle and Gatekeeper access.
+}
